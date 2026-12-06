@@ -12,6 +12,27 @@ pub(crate) fn tls_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 pub trait ControlPort: Send + Sync {
+    fn native_file_begin(
+        &self,
+        _identity: DeviceIdentity,
+        _value: olo_toolgate_contracts::v2::NativeFileEffectBegin,
+    ) -> Call<'_, olo_toolgate_contracts::v2::NativeFileEffectGrant> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    fn native_file_receipt(
+        &self,
+        _identity: DeviceIdentity,
+        _value: olo_toolgate_contracts::v2::NativeFileEffectReceipt,
+    ) -> Call<'_, olo_toolgate_contracts::v2::NativeFileAck> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    fn native_file_close(
+        &self,
+        _identity: DeviceIdentity,
+        _value: olo_toolgate_contracts::v2::NativeFileScopeClosed,
+    ) -> Call<'_, olo_toolgate_contracts::v2::NativeFileAck> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
     /// Assertion only: it cannot change the configured destination or authenticate a request.
     fn bind_tenant(&self, _tenant: &str) -> Result<()> {
         Ok(())
@@ -36,7 +57,29 @@ pub trait ControlPort: Send + Sync {
         &self,
         _identity: DeviceIdentity,
         _request: EnterprisePermitConsumption,
-    ) -> Call<'_, EnterpriseInvocation> {
+    ) -> Call<'_, olo_toolgate_contracts::v2::NativePermitConsumed> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    fn kill_keys(
+        &self,
+        _identity: DeviceIdentity,
+    ) -> Call<'_, olo_toolgate_contracts::v2::KillTrustDocument> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    fn kill_state(
+        &self,
+        _identity: DeviceIdentity,
+    ) -> Call<'_, olo_toolgate_contracts::v2::KillPush> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    fn kill_ack(&self, _identity: DeviceIdentity, _epoch: u64) -> Call<'_, ()> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    fn heartbeat(
+        &self,
+        _identity: DeviceIdentity,
+        _request: olo_toolgate_contracts::v2::LeaseHeartbeat,
+    ) -> Call<'_, olo_toolgate_contracts::v2::LeaseRenewal> {
         Box::pin(async { Err(Failure::Unsupported) })
     }
     fn report_effect(
@@ -61,6 +104,15 @@ pub trait ControlPort: Send + Sync {
     ) -> Call<'_, olo_toolgate_contracts::v2::RunEventAck> {
         Box::pin(async { Err(Failure::Unsupported) })
     }
+    /// DETAILED Insights spans of a call Control relayed to this device (ADR 031 §9).
+    fn insights_spans(
+        &self,
+        _identity: DeviceIdentity,
+        _invocation_id: String,
+        _batch: olo_toolgate_contracts::v2::InsightsSpanBatch,
+    ) -> Call<'_, olo_toolgate_contracts::v2::InsightsSpanAck> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
     fn remote_result(
         &self,
         _identity: DeviceIdentity,
@@ -69,6 +121,21 @@ pub trait ControlPort: Send + Sync {
         Box::pin(async { Err(Failure::Unsupported) })
     }
     fn desired(&self, _identity: DeviceIdentity) -> Call<'_, FleetSignedDocument> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    /// The signed desired trigger document of this device (ADR 058, plan 8.1).
+    fn trigger_desired(
+        &self,
+        _identity: DeviceIdentity,
+    ) -> Call<'_, olo_toolgate_contracts::v2::SignedTriggerDesiredDocument> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    /// The descriptor of a trigger this device runs, pinned by its digest.
+    fn trigger_descriptor(
+        &self,
+        _identity: DeviceIdentity,
+        _digest: String,
+    ) -> Call<'_, serde_json::Value> {
         Box::pin(async { Err(Failure::Unsupported) })
     }
     fn artifact_grant(
@@ -109,6 +176,17 @@ pub struct HttpsControl {
     contracts: Arc<Contracts>,
     packets: crate::diagnostics::PacketLog,
     socket: crate::socket::Channel,
+}
+/// Task members this client accepts beyond the original relay shape. Control sends a relayed task's trace context,
+/// execution context and span request only to clients that name the feature (ADR 031 §2).
+pub const CLIENT_FEATURES: &str = "remote-task-context.v1";
+fn client_features() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "toolgate-client-features",
+        reqwest::header::HeaderValue::from_static(CLIENT_FEATURES),
+    );
+    headers
 }
 impl HttpsControl {
     async fn refusal(&self, mut response: reqwest::Response) -> Failure {
@@ -167,7 +245,8 @@ impl HttpsControl {
             .timeout(Duration::from_secs(config.request_timeout_seconds))
             .connect_timeout(Duration::from_secs(5))
             .pool_max_idle_per_host(1)
-            .user_agent(concat!("olo-toolgate-client/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("olo-toolgate-client/", env!("CARGO_PKG_VERSION")))
+            .default_headers(client_features());
         if let Some(path) = &config.ca_certificate_path {
             let bytes = crate::storage::read_owned(path, 16384, false)?;
             let root = reqwest::Certificate::from_pem(&bytes).map_err(|_| Failure::Validation)?;
@@ -258,7 +337,14 @@ impl HttpsControl {
         if status != 200 {
             return Err(self.refusal(response).await);
         }
-        if response.content_length().is_some_and(|n| n > 131072)
+        let max_reply = if model == "KillPush" {
+            2 * 1024 * 1024
+        } else {
+            131072
+        };
+        if response
+            .content_length()
+            .is_some_and(|n| n > max_reply as u64)
             || response
                 .headers()
                 .get("content-type")
@@ -269,7 +355,7 @@ impl HttpsControl {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Unavailable)? {
-            if bytes.len() + chunk.len() > 131072 {
+            if bytes.len() + chunk.len() > max_reply {
                 return Err(Failure::Validation);
             }
             bytes.extend_from_slice(&chunk);
@@ -381,11 +467,10 @@ impl ControlPort for HttpsControl {
             .await
         })
     }
-    fn consume_effect(
+    fn kill_keys(
         &self,
         identity: DeviceIdentity,
-        request: EnterprisePermitConsumption,
-    ) -> Call<'_, EnterpriseInvocation> {
+    ) -> Call<'_, olo_toolgate_contracts::v2::KillTrustDocument> {
         Box::pin(async move {
             let client = Self::builder(&self.config)?
                 .identity(self.key.tls_identity(&identity)?)
@@ -393,12 +478,110 @@ impl ControlPort for HttpsControl {
                 .map_err(|_| Failure::Unavailable)?;
             self.request(
                 &client,
-                "/api/control/v1/access/permits/consume",
+                "/api/control/v1/endpoints/kills/keys",
+                None,
+                "KillTrustDocument",
+            )
+            .await
+        })
+    }
+    fn kill_state(
+        &self,
+        identity: DeviceIdentity,
+    ) -> Call<'_, olo_toolgate_contracts::v2::KillPush> {
+        Box::pin(async move {
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            self.request(&client, "/api/control/v1/endpoints/kills", None, "KillPush")
+                .await
+        })
+    }
+    fn kill_ack(&self, identity: DeviceIdentity, epoch: u64) -> Call<'_, ()> {
+        Box::pin(async move {
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            let _: olo_toolgate_contracts::v2::KillAcknowledgement = self
+                .request(
+                    &client,
+                    "/api/control/v1/endpoints/kills/acknowledgements",
+                    Some(self.contracts.encode(
+                        "KillAcknowledgement",
+                        &olo_toolgate_contracts::v2::KillAcknowledgement {
+                            authorization_epoch: epoch,
+                            delivery_path: olo_toolgate_contracts::v2::KillDeliveryPath::CheckIn,
+                        },
+                    )?),
+                    "KillAcknowledgement",
+                )
+                .await?;
+            Ok(())
+        })
+    }
+    fn heartbeat(
+        &self,
+        identity: DeviceIdentity,
+        request: olo_toolgate_contracts::v2::LeaseHeartbeat,
+    ) -> Call<'_, olo_toolgate_contracts::v2::LeaseRenewal> {
+        Box::pin(async move {
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            self.request(
+                &client,
+                &format!(
+                    "/api/control/v1/access/invocations/{}/heartbeat",
+                    request.invocation_id
+                ),
+                Some(self.contracts.encode("LeaseHeartbeat", &request)?),
+                "LeaseRenewal",
+            )
+            .await
+        })
+    }
+    fn consume_effect(
+        &self,
+        identity: DeviceIdentity,
+        request: EnterprisePermitConsumption,
+    ) -> Call<'_, olo_toolgate_contracts::v2::NativePermitConsumed> {
+        Box::pin(async move {
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            self.request(
+                &client,
+                "/api/control/v1/access/native-permits/consume",
                 Some(
                     self.contracts
                         .encode("EnterprisePermitConsumption", &request)?,
                 ),
-                "EnterpriseInvocation",
+                "NativePermitConsumed",
+            )
+            .await
+        })
+    }
+    fn insights_spans(
+        &self,
+        identity: DeviceIdentity,
+        invocation_id: String,
+        batch: olo_toolgate_contracts::v2::InsightsSpanBatch,
+    ) -> Call<'_, olo_toolgate_contracts::v2::InsightsSpanAck> {
+        Box::pin(async move {
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            let path = format!("/api/control/v1/access/invocations/{invocation_id}/insights/spans");
+            self.request(
+                &client,
+                &path,
+                Some(self.contracts.encode("InsightsSpanBatch", &batch)?),
+                "InsightsSpanAck",
             )
             .await
         })
@@ -498,6 +681,63 @@ impl ControlPort for HttpsControl {
             Ok(response)
         })
     }
+    fn native_file_begin(
+        &self,
+        identity: DeviceIdentity,
+        value: olo_toolgate_contracts::v2::NativeFileEffectBegin,
+    ) -> Call<'_, olo_toolgate_contracts::v2::NativeFileEffectGrant> {
+        Box::pin(async move {
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            self.request(
+                &client,
+                "/api/control/v1/mcp/native-files/begin",
+                Some(self.contracts.encode("NativeFileEffectBegin", &value)?),
+                "NativeFileEffectGrant",
+            )
+            .await
+        })
+    }
+    fn native_file_receipt(
+        &self,
+        identity: DeviceIdentity,
+        value: olo_toolgate_contracts::v2::NativeFileEffectReceipt,
+    ) -> Call<'_, olo_toolgate_contracts::v2::NativeFileAck> {
+        Box::pin(async move {
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            self.request(
+                &client,
+                "/api/control/v1/mcp/native-files/receipts",
+                Some(self.contracts.encode("NativeFileEffectReceipt", &value)?),
+                "NativeFileAck",
+            )
+            .await
+        })
+    }
+    fn native_file_close(
+        &self,
+        identity: DeviceIdentity,
+        value: olo_toolgate_contracts::v2::NativeFileScopeClosed,
+    ) -> Call<'_, olo_toolgate_contracts::v2::NativeFileAck> {
+        Box::pin(async move {
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            self.request(
+                &client,
+                "/api/control/v1/mcp/native-files/close",
+                Some(self.contracts.encode("NativeFileScopeClosed", &value)?),
+                "NativeFileAck",
+            )
+            .await
+        })
+    }
     fn remote_result(
         &self,
         identity: DeviceIdentity,
@@ -549,6 +789,49 @@ impl ControlPort for HttpsControl {
                 "FleetSignedDocument",
             )
             .await
+        })
+    }
+    fn trigger_desired(
+        &self,
+        identity: DeviceIdentity,
+    ) -> Call<'_, olo_toolgate_contracts::v2::SignedTriggerDesiredDocument> {
+        Box::pin(async move {
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            self.request(
+                &client,
+                "/api/control/v1/endpoint/triggers/desired",
+                None,
+                "SignedTriggerDesiredDocument",
+            )
+            .await
+        })
+    }
+    fn trigger_descriptor(
+        &self,
+        identity: DeviceIdentity,
+        digest: String,
+    ) -> Call<'_, serde_json::Value> {
+        Box::pin(async move {
+            if !digest.starts_with("sha256:")
+                || digest.len() != 71
+                || !digest[7..]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(Failure::Validation);
+            }
+            let client = Self::builder(&self.config)?
+                .identity(self.key.tls_identity(&identity)?)
+                .build()
+                .map_err(|_| Failure::Unavailable)?;
+            let path = format!("/api/control/v1/endpoint/triggers/descriptors/{digest}");
+            let descriptor: olo_toolgate_contracts::v2::TriggerDescriptor = self
+                .request(&client, &path, None, "TriggerDescriptor")
+                .await?;
+            serde_json::to_value(descriptor).map_err(|_| Failure::Validation)
         })
     }
     fn artifact_grant(
@@ -703,6 +986,17 @@ impl ControlPort for HttpsControl {
 #[cfg(test)]
 mod tenant_tests {
     use super::*;
+    #[test]
+    fn every_request_names_the_task_members_this_client_accepts() {
+        // Control (EndpointService.TASK_CONTEXT) sends a relayed task's trace and execution context only to
+        // clients that name this feature; released clients reject unknown task members.
+        assert_eq!(
+            client_features()
+                .get("toolgate-client-features")
+                .and_then(|v| v.to_str().ok()),
+            Some("remote-task-context.v1")
+        );
+    }
     #[test]
     fn transport_assertion_is_optional_then_immutable_and_canonical() {
         let directory = crate::storage::test_directory("tenant-http");

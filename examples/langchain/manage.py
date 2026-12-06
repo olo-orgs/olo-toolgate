@@ -20,7 +20,7 @@ import packages
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 STATE = Path(os.environ.get('TOOLGATE_LANGCHAIN_STATE', str(HERE / '.state'))).resolve()
-spec = importlib.util.spec_from_file_location('debug_configuration', ROOT / 'debug/configure-debug-agent.py')
+spec = importlib.util.spec_from_file_location('debug_configuration', ROOT / 'debug/profiled/configure-debug-agent.py')
 shared = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(shared)
 TOOLS = packages.TOOLS
@@ -63,7 +63,7 @@ def docker(service, arguments, input=None):
     operation = 'read-device-status' if status_read else 'container-command'
     try:
         result = subprocess.run(COMPOSE + ['exec', '-T', service] + arguments,
-                                input=input, capture_output=True, text=True, timeout=5 if status_read else 60, cwd=HERE)
+                                input=input, capture_output=True, text=True, timeout=15 if status_read else 60, cwd=HERE)
     except subprocess.TimeoutExpired:
         raise DockerCommandError(service, operation, 'command-timeout') from None
     if result.returncode:
@@ -111,18 +111,20 @@ class Configuration(shared.Configuration):
             filename = 'bootstrap-password' + ('' if username == 'admin' else '-' + username)
             initial = docker('quickstart', ['/opt/quickstart-python/bin/python', '-c',
                 'from pathlib import Path; p=Path("/data/' + filename + '"); print(p.read_text().strip() if p.exists() else "")'])
-            path = STATE / 'console-passwords.json'
-            saved = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+            directory = STATE / 'credentials' / username
+            path = directory / 'password.txt'
             if initial:
                 password = secrets.token_urlsafe(32)
-                saved[username] = password
-                shared.private_file(path, json.dumps(saved))
+                shared.private_file(directory/'username.txt', username+'\n')
+                shared.private_file(path, password+'\n')
                 replacement = password
                 password = initial
-            elif username in saved:
-                password = saved[username]
+            elif path.is_file():
+                if (directory/'username.txt').read_text(encoding='utf-8').strip()!=username:
+                    raise ValueError('Stored console credential identity does not match')
+                password = path.read_text(encoding='utf-8').strip()
             elif not password:
-                raise ValueError('Installation password already changed; provide the existing credential in .env')
+                raise ValueError('Installation password already changed; supply the existing username.txt/password.txt in '+str(directory))
         super().login(key, username, password, replacement)
 
 
@@ -312,7 +314,7 @@ def configure_package_device():
 
 
 def load_mimic():
-    spec = importlib.util.spec_from_file_location('agent_mimic', ROOT / 'debug/agent-mimic.py')
+    spec = importlib.util.spec_from_file_location('agent_mimic', ROOT / 'debug/profiled/agent-mimic.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -407,7 +409,7 @@ def provision(args):
     device = selection['deviceId']
     configure_package_device()
     wait_device(config, device)
-    release = packages.publish(config, STATE/'package/hotfolder.tgpkg')
+    release = packages.publish(config, STATE/'package/hotfolder.olotool')
     selected = [{'tool': tool} for tool in config.all('tools') if tool['id'] in TOOLS]
     if {profile['tool']['id'] for profile in selected} != TOOLS:
         raise ValueError('The client release did not register the required HotFolder tools')

@@ -16,7 +16,105 @@ export interface AdmissionResponse {
   readonly reason?: RefusalReason;
 }
 export type ApiChange = "NONE" | "PATCH" | "MINOR" | "MAJOR";
+/** Short-lived signed user/tenant access token. Obtain a new token through password login after expiry. */
+export interface ApplicationAccessToken {
+  readonly accessToken: string;
+  readonly tokenType: string;
+  readonly expiresIn: number;
+}
+/** Durable structural notification. RESULT announces an available result; read the separately authorized result endpoint for private output. */
+export interface ApplicationEvent {
+  readonly eventId: string;
+  readonly tenantId: string;
+  readonly sourceType: ApplicationEventSource;
+  readonly sourceId: string;
+  readonly sequence: number;
+  readonly kind: ApplicationEventKind;
+  readonly createdAtUnixMs: number;
+  readonly data: Record<string, unknown>;
+}
+export type ApplicationEventKind = "PROGRESS" | "RESULT" | "TRIGGER_STATUS";
+/** Bounded durable source events in sequence order. Cursors are scoped to one authorized source. */
+export interface ApplicationEventPage {
+  readonly items: ReadonlyArray<ApplicationEvent>;
+  readonly nextCursor: number;
+}
+export type ApplicationEventSource = "WORKFLOW" | "TRIGGER";
+/** V1 existing-user password login. Tenant is required in Toolgate-Tenant-ID; OAuth is not required. */
+export interface ApplicationPasswordLoginRequest {
+  readonly username: string;
+  readonly password: string;
+}
+/** Structural status for one readable trigger assignment, without configuration or source event payloads. */
+export interface ApplicationTriggerStatus {
+  readonly assignmentId: string;
+  readonly status: TriggerAssignmentStatus;
+}
+/** Caller-owned registration metadata; no signing key or user token is exposed. */
+export interface ApplicationWebhook {
+  readonly id: string;
+  readonly sourceType: ApplicationEventSource;
+  readonly sourceId: string;
+  readonly eventKinds: ReadonlyArray<ApplicationEventKind>;
+  readonly callbackUrl: string;
+  readonly expiresAtUnixMs: number;
+  readonly state: ApplicationWebhookState;
+  readonly nextCursor: number;
+  readonly attempts: number;
+}
+/** Signed destination-ownership challenge. Return HMAC-SHA256(secret, verify.subscriptionId.challenge) using the supplied subscription ID and challenge as proof. */
+export interface ApplicationWebhookChallenge {
+  readonly type: string;
+  readonly subscriptionId: string;
+  readonly challenge: string;
+}
+/** Caller-owned HTTPS notification subscription. Source ID is a run ID or trigger assignment name. Verification and current source permissions are required before delivery. */
+export interface ApplicationWebhookCreate {
+  readonly sourceType: ApplicationEventSource;
+  readonly sourceId: string;
+  readonly eventKinds: ReadonlyArray<ApplicationEventKind>;
+  readonly callbackUrl: string;
+  readonly expiresAtUnixMs: number;
+  readonly after: number;
+}
+/** Signed webhook delivery envelope. Use subscriptionId to select the signing key, verify timestamp and raw-body signature, then deduplicate by event.eventId. */
+export interface ApplicationWebhookDelivery {
+  readonly subscriptionId: string;
+  readonly event: ApplicationEvent;
+}
+/** V1 external application ApplicationWebhookPage contract; current tenant and user authorization remain required. */
+export interface ApplicationWebhookPage {
+  readonly items: ReadonlyArray<ApplicationWebhook>;
+}
+/** Registration response, including a private per-subscription signing secret. Exact authenticated retries may recover the same secret; it is encrypted at rest and absent from list/read responses. */
+export interface ApplicationWebhookRegistration {
+  readonly id: string;
+  readonly sourceType: ApplicationEventSource;
+  readonly sourceId: string;
+  readonly eventKinds: ReadonlyArray<ApplicationEventKind>;
+  readonly callbackUrl: string;
+  readonly expiresAtUnixMs: number;
+  readonly state: ApplicationWebhookState;
+  readonly nextCursor: number;
+  readonly attempts: number;
+  readonly signingSecret: string;
+}
+export type ApplicationWebhookState = "PENDING" | "ACTIVE" | "REVOKED" | "FAILED" | "EXPIRED";
+/** V1 external application ApplicationWebhookVerificationProof contract; current tenant and user authorization remain required. */
+export interface ApplicationWebhookVerificationProof {
+  readonly proof: string;
+}
 export type AuthType = "API_KEY" | "BASIC" | "OAUTH2_CLIENT_CREDENTIALS" | "TOKEN_EXCHANGE" | "CONNECTION" | "CUSTOM";
+/** Exact JCS offline approval payload. Issued-to-expiry window is at most ten minutes; two or three distinct current operator keys must approve identical claims. */
+export interface BreakGlassApprovalClaims {
+  readonly tenantId: string;
+  readonly requestId: string;
+  readonly scope: KillScope;
+  readonly mode: KillMode;
+  readonly reason: string;
+  readonly issuedAtUnixMs: number;
+  readonly notAfterUnixMs: number;
+}
 /** Break-glass kill: 2-of-3 operator signatures, adds kills only. */
 export interface BreakGlassRequest {
   readonly scope: KillScope;
@@ -202,6 +300,7 @@ export interface ControlSettingsView {
 }
 export type CredentialKind = "STATIC_TOKEN" | "JWT" | "INTROSPECTION";
 export type DeclarationId = string;
+export type DeclaredId = string;
 /** Deployment binding. */
 export interface DeploymentBinding {
   readonly bindingFormatVersion: 1;
@@ -226,10 +325,11 @@ export interface DeploymentGrant {
 }
 /** Deployment-time package provisioning for one profile (docs/contracts/platform-requirements.md). Applied by Control at deployment; removing an entry never uninstalls a package. */
 export interface DeploymentProfile {
-  readonly profileVersion: 1;
+  readonly profileVersion: 2;
   readonly profileId: string;
   readonly packages: ReadonlyArray<ProfilePackage>;
   readonly readiness?: ReadonlyArray<ProfileReadinessCase>;
+  readonly workflows?: WorkflowConfiguration;
 }
 /** Where the package runs. */
 export interface DeploymentTarget {
@@ -284,6 +384,14 @@ export interface DiscoveryPublicKey {
 export interface Dispatch {
   readonly permit: SignedInvocationPermit;
   readonly arguments: Record<string, unknown>;
+  readonly traceparent?: string;
+  readonly executionContext?: ExecutionContext;
+  readonly collectSpans?: boolean;
+}
+/** Supervisor-only broker-injected key. Persisted once per effect; tools cannot select its value. */
+export interface DownstreamEffectKey {
+  readonly header: string;
+  readonly value: string;
 }
 /** Reviewed effect class per tool. */
 export interface EffectApproval {
@@ -293,6 +401,129 @@ export interface EffectApproval {
   readonly missingKeyPolicy: MissingKeyPolicy;
   readonly approvalId: string;
 }
+export type EffectBodyMode = "NONE" | "CANONICAL_JSON";
+export type EffectClassification = "READ" | "WRITE" | "DESTRUCTIVE" | "FINANCIAL";
+/** Authenticated explicit approval of one immutable preview and revision. No worker-provided replacement intent or validity window is accepted. */
+export interface EffectConsentApprovalRequest {
+  readonly previewDigest: string;
+  readonly expectedRevision: number;
+}
+/** Signed admission reference to exact approved consent; never substitutes for current Control authority at the effect boundary. */
+export interface EffectConsentBinding {
+  readonly consentId: string;
+  readonly previewDigest: string;
+}
+/** Control-reconstructed outbound business request. Contains resolved mapped values, never credentials. Native MCP excludes handler ID and opaque session/protocol headers; these remain bound by the execution grant. */
+export interface EffectConsentMappedRequest {
+  readonly kind: EffectConsentMappingKind;
+  readonly routeId: string;
+  readonly classification: EffectClassification;
+  readonly scheme: "https";
+  readonly host: string;
+  readonly port: number;
+  readonly method: string;
+  readonly path: string;
+  readonly query: string;
+  readonly headers: Record<string, unknown>;
+  readonly contentType: string;
+  readonly bodyMode: EffectBodyMode;
+  readonly body: unknown;
+}
+export type EffectConsentMappingKind = "MAPPED_HTTP" | "NATIVE_MCP";
+/** Immutable exact-effect preview created by Control from authenticated original arguments and pinned reviewed mappings. Its canonical digest must be explicitly approved; ordinary invocation approval is not exact consent. Validity never exceeds original operation and credential deadlines. */
+export interface EffectConsentPreview {
+  readonly consentId: string;
+  readonly tenantId: string;
+  readonly operationId: string;
+  readonly runId: string;
+  readonly toolId: string;
+  readonly action: string;
+  readonly argumentsDigest: string;
+  readonly resources: ReadonlyArray<V1.ResourceDescriptor>;
+  readonly profileDigest: string;
+  readonly notBeforeUnixMs: number;
+  readonly expiresAtUnixMs: number;
+  readonly slots: ReadonlyArray<EffectConsentSlot>;
+}
+/** Explicit bounded route allowance. Each distinct effect identity reserves one use atomically with its authorization; another generation of the same identity reuses that use. */
+export interface EffectConsentSlot {
+  readonly slotIndex: number;
+  readonly request: EffectConsentMappedRequest;
+  readonly permittedCount: number;
+}
+export type EffectConsentState = "PENDING" | "APPROVED" | "REVOKED";
+/** Scoped exact-effect review presentation, with a revision that changes on approval or revocation. */
+export interface EffectConsentView {
+  readonly preview: EffectConsentPreview;
+  readonly previewDigest: string;
+  readonly state: EffectConsentState;
+  readonly revision: number;
+  readonly reviewedBy?: string;
+  readonly approvedAtUnixMs?: number;
+}
+/** Issued authority and conservative monotonic send budget, measured from before the issuance request. */
+export interface EffectGrant {
+  readonly grant: SignedEffectGrant;
+  readonly validForMs: number;
+  readonly downstreamKey?: DownstreamEffectKey;
+  readonly fencedTarget?: FencedTarget;
+}
+/** Single-owner exact-request authorization. Target consumption is the ordering point for explicitly fenced HTTP targets; unfenced dispatch remains bounded to two seconds. */
+export interface EffectGrantClaims {
+  readonly iss: string;
+  readonly aud: string;
+  readonly iat: number;
+  readonly nbf: number;
+  readonly exp: number;
+  readonly tenantId: string;
+  readonly invocationId: string;
+  readonly fencingToken: string;
+  readonly authorizationEpoch: number;
+  readonly effectId: string;
+  readonly generation: number;
+  readonly authNonce: string;
+  readonly brokerInstanceId: string;
+  readonly handlerId: string;
+  readonly httpRequestDigest: string;
+  readonly profileDigest: string;
+  readonly routeId: string;
+  readonly classification: EffectClassification;
+  readonly downstreamKey?: DownstreamEffectKey;
+  readonly fencedTarget?: FencedTarget;
+  readonly executorKeySha256: string;
+}
+/** One owner may claim the SENDING transition once. */
+export interface EffectGrantDispatch {
+  readonly grant: SignedEffectGrant;
+  readonly brokerInstanceId: string;
+  readonly handlerId: string;
+}
+/** Only explicit true permits the single transport send. */
+export interface EffectGrantDispatchAllowed {
+  readonly authorized: boolean;
+}
+/** Request for fresh owner-bound authority. Control independently verifies the signed argument preimage and reconstructs the reviewed request. */
+export interface EffectGrantIssue {
+  readonly invocationId: string;
+  readonly fencingToken: string;
+  readonly invocationPermit: SignedInvocationPermit;
+  readonly brokerInstanceId: string;
+  readonly handlerId: string;
+  readonly arguments: Record<string, unknown>;
+  readonly httpRequestDigest: string;
+  readonly httpRequestManifest: V1.PreparedHttpRequestManifest;
+  readonly effectKey?: string;
+}
+/** Reviewed request blueprint. Values are constants or closed $arg JSON-pointer references; resolved argument data is never interpreted as a template. */
+export interface EffectIntentBlueprint {
+  readonly path: unknown;
+  readonly query: Record<string, unknown>;
+  readonly headers: Record<string, unknown>;
+  readonly contentType: string;
+  readonly bodyMode: EffectBodyMode;
+  readonly body: unknown;
+}
+export type EffectKey = string;
 export type EffectSafety = "READ_ONLY" | "IDEMPOTENT" | "NON_IDEMPOTENT" | "UNKNOWN";
 /** GET /api/control/v1/deployments/{bindingId}/effective. */
 export interface EffectiveDeployment {
@@ -316,6 +547,16 @@ export interface ErrorDeclaration {
   readonly retryable: boolean;
 }
 export type EventId = string;
+/** Correlation context of one execution attempt (ADR 031). executionId and attemptNumber are set by the executor from its permit; the other members are declared by the caller, are never trusted and never affect authorization, routing or policy. */
+export interface ExecutionContext {
+  readonly executionId?: string;
+  readonly attemptNumber?: number;
+  readonly toolCallId?: string;
+  readonly sessionId?: string;
+  readonly agentRunId?: string;
+  readonly parentInvocationId?: string;
+  readonly tracestate?: string;
+}
 /** Execution settings with defaults resolved. */
 export interface ExecutionSettings {
   readonly async: boolean;
@@ -324,6 +565,12 @@ export interface ExecutionSettings {
   readonly maxConcurrency?: number;
   readonly cancelIfAbandoned: boolean;
 }
+/** Independently reviewed target identity and qualified target implementation. This declaration grants no authority by itself. */
+export interface FencedTarget {
+  readonly targetId: string;
+  readonly targetClass: FencedTargetClass;
+}
+export type FencedTargetClass = "SHARED_SQL" | "SQL_WITH_EXTERNAL_ACTION";
 export type FrameKind = "RESULT" | "PROGRESS" | "INPUT_REQUEST" | "LOG" | "BROKER_REQUEST" | "BROKER_RESPONSE";
 /** Gateway settings. */
 export interface GatewaySettings {
@@ -364,6 +611,211 @@ export interface InputRequestFrame {
   readonly requestId: string;
   readonly request: Record<string, unknown>;
 }
+/** Control's acknowledgement of one admission batch. */
+export interface InsightsAdmissionAck {
+  readonly sequence: number;
+  readonly duplicate: boolean;
+}
+/** Gateway to Control: admission counts since the previous batch of this process epoch. Best-effort; Control ignores a repeated (gatewayId, epoch, sequence) and reports missing sequences as source gaps. */
+export interface InsightsAdmissionBatch {
+  readonly gatewayId: string;
+  readonly epoch: string;
+  readonly sequence: number;
+  readonly lastBatch?: boolean;
+  readonly droppedRequests?: number;
+  readonly counts: ReadonlyArray<InsightsAdmissionCount>;
+}
+export type InsightsAdmissionCategory = "UNAUTHENTICATED" | "POLICY_DENIED" | "APPROVAL_REQUIRED" | "RATE_LIMITED" | "KILL_SWITCH" | "INVALID_REQUEST";
+/** Requests of one category for one tool in one closed minute bucket. */
+export interface InsightsAdmissionCount {
+  readonly bucketStartUnixMs: number;
+  readonly toolId?: string;
+  readonly category: InsightsAdmissionCategory;
+  readonly count: number;
+}
+/** Admission decisions in one bucket. */
+export interface InsightsAdmissionPoint {
+  readonly bucketStartUnixMs: number;
+  readonly category: InsightsAdmissionCategory;
+  readonly count: number;
+}
+/** One execution attempt: one consumed permit. */
+export interface InsightsAttempt {
+  readonly attemptNumber: number;
+  readonly executionId?: string;
+  readonly executorId?: string;
+  readonly startedAtUnixMs?: number;
+  readonly endedAtUnixMs?: number;
+  readonly outcome?: InsightsOutcome;
+  readonly durationMs?: number;
+}
+export type InsightsErrorCategory = "POLICY" | "TIMEOUT" | "CANCELLED" | "TOOL_ERROR" | "INFRASTRUCTURE" | "INVALID_REQUEST" | "PARTIAL" | "UNKNOWN";
+export type InsightsGranularity = "MINUTE" | "HOUR" | "DAY";
+/** One invocation's summary, projected from its transition facts. Durations are absent when not measured. */
+export interface InsightsInvocation {
+  readonly tenantId: string;
+  readonly invocationId: string;
+  readonly toolId: string;
+  readonly action: string;
+  readonly clientId?: string;
+  readonly userId?: string;
+  readonly agentId?: string;
+  readonly toolCallId?: string;
+  readonly sessionId?: string;
+  readonly agentRunId?: string;
+  readonly parentInvocationId?: string;
+  readonly outcome: InsightsOutcome;
+  readonly errorCategory?: InsightsErrorCategory;
+  readonly attempts: number;
+  readonly acceptedAtUnixMs: number;
+  readonly approvalRequestedAtUnixMs?: number;
+  readonly approvalResolvedAtUnixMs?: number;
+  readonly queuedAtUnixMs?: number;
+  readonly firstStartedAtUnixMs?: number;
+  readonly terminalAtUnixMs?: number;
+  readonly approvalMs?: number;
+  readonly queueMs?: number;
+  readonly executionMs?: number;
+  readonly endToEndMs?: number;
+  readonly partialCoverage: boolean;
+}
+/** The detail window: summary, attempts and, while facts are retained, the transitions. */
+export interface InsightsInvocationDetail {
+  readonly invocation: InsightsInvocation;
+  readonly attempts: ReadonlyArray<InsightsAttempt>;
+  readonly transitions: ReadonlyArray<InsightsTransition>;
+  readonly transitionsRetained: boolean;
+  readonly spans?: ReadonlyArray<InsightsSpan>;
+  readonly spanState?: InsightsSpanState;
+}
+/** Explorer results, newest first. next continues the search. */
+export interface InsightsInvocationPage {
+  readonly items: ReadonlyArray<InsightsInvocation>;
+  readonly next?: string;
+}
+export type InsightsMode = "NONE" | "BASIC" | "DETAILED";
+export type InsightsOutcome = "PENDING_APPROVAL" | "IN_PROGRESS" | "SUCCEEDED" | "FAILED" | "PARTIAL" | "CANCELLED" | "EXPIRED" | "OUTCOME_UNKNOWN";
+/** Recompute one tenant's aggregate cells for a range from its summaries. dryRun only compares. */
+export interface InsightsRebuildRequest {
+  readonly tenantId: string;
+  readonly fromUnixMs: number;
+  readonly toUnixMs: number;
+  readonly dryRun: boolean;
+}
+/** How many cells the recomputation compared and how many differed from the live projection. */
+export interface InsightsRebuildResult {
+  readonly tenantId: string;
+  readonly fromUnixMs: number;
+  readonly toUnixMs: number;
+  readonly cellsCompared: number;
+  readonly cellsDiffering: number;
+  readonly applied: boolean;
+}
+/** Aggregates for a range. Data before unavailableBeforeUnixMs has expired at this granularity and is absent, not zero. */
+export interface InsightsSeries {
+  readonly granularity: InsightsGranularity;
+  readonly fromUnixMs: number;
+  readonly toUnixMs: number;
+  readonly groupBy: string;
+  readonly unavailableBeforeUnixMs?: number;
+  readonly histogramBoundsMs: ReadonlyArray<number>;
+  readonly points: ReadonlyArray<InsightsSeriesPoint>;
+  readonly admissions: ReadonlyArray<InsightsAdmissionPoint>;
+}
+/** One bucket and outcome. histogram holds counts per InsightsSeries.histogramBoundsMs bucket (last is overflow). */
+export interface InsightsSeriesPoint {
+  readonly bucketStartUnixMs: number;
+  readonly key: string;
+  readonly outcome: InsightsOutcome;
+  readonly count: number;
+  readonly durationCount: number;
+  readonly durationSumMs: number;
+  readonly histogram: ReadonlyArray<number>;
+}
+/** One caller-declared session in a range: its calls by acceptance time. Session IDs are declared by the caller and not verified. */
+export interface InsightsSession {
+  readonly tenantId: string;
+  readonly sessionId: string;
+  readonly firstAcceptedAtUnixMs: number;
+  readonly lastActivityUnixMs: number;
+  readonly calls: number;
+  readonly succeeded: number;
+  readonly failed: number;
+  readonly unfinished: number;
+  readonly agentRuns: number;
+  readonly tools: number;
+}
+/** A tenant's sessions with calls accepted in the range, most recent activity first. next continues the list. */
+export interface InsightsSessionPage {
+  readonly items: ReadonlyArray<InsightsSession>;
+  readonly next?: string;
+  readonly callsWithoutSession: number;
+}
+/** Every retained call of one session, oldest first, plus calls that declared one of them as parent (nested work), to a bounded depth. */
+export interface InsightsSessionTimeline {
+  readonly tenantId: string;
+  readonly sessionId: string;
+  readonly invocations: ReadonlyArray<InsightsInvocation>;
+  readonly truncated: boolean;
+}
+/** Admission counts that may be missing: a skipped sequence, or an epoch that stopped without a final batch. */
+export interface InsightsSourceGap {
+  readonly tenantId: string;
+  readonly gatewayId: string;
+  readonly epoch: string;
+  readonly lastSequence: number;
+  readonly missingSequences: number;
+  readonly lastSeenUnixMs: number;
+  readonly droppedRequests: number;
+}
+/** One allowlisted span. Metadata only: never arguments, outputs, URLs, headers or secrets. */
+export interface InsightsSpan {
+  readonly traceId: string;
+  readonly spanId: string;
+  readonly parentSpanId?: string;
+  readonly name: InsightsSpanName;
+  readonly source?: InsightsSpanSource;
+  readonly invocationId: string;
+  readonly executionId?: string;
+  readonly startUnixMs: number;
+  readonly durationMs: number;
+  readonly status: InsightsSpanStatus;
+  readonly routeId?: string;
+  readonly httpStatus?: number;
+  readonly errorCode?: string;
+}
+/** How many spans Control buffered and how many it refused (unknown invocation, wrong executor, over a bound). */
+export interface InsightsSpanAck {
+  readonly accepted: number;
+  readonly refused: number;
+}
+/** Spans from one producer. Best-effort: droppedSpans counts what the producer could not keep. */
+export interface InsightsSpanBatch {
+  readonly spans: ReadonlyArray<InsightsSpan>;
+  readonly droppedSpans?: number;
+}
+export type InsightsSpanName = "GATEWAY_REQUEST" | "GATEWAY_AUTHORIZE" | "GATEWAY_DISPATCH" | "HOST_ADMISSION" | "HOST_EXECUTE" | "HOST_EGRESS" | "CLIENT_EXECUTE";
+export type InsightsSpanSource = "GATEWAY" | "TOOL_HOST" | "CLIENT";
+export type InsightsSpanState = "NOT_COLLECTED" | "PENDING" | "RETAINED" | "SAMPLED_OUT" | "DROPPED";
+export type InsightsSpanStatus = "OK" | "ERROR";
+/** Read first by the operator page: what is collected and how current it is. */
+export interface InsightsStatus {
+  readonly mode: InsightsMode;
+  readonly generatedAtUnixMs: number;
+  readonly tenants: number;
+  readonly unprojectedFacts: number;
+  readonly oldestUnprojectedUnixMs?: number;
+  readonly summariesSuspendedTenants: number;
+  readonly failedTenants: number;
+  readonly sourceGaps: ReadonlyArray<InsightsSourceGap>;
+}
+/** One retained transition fact, for the stage timeline. */
+export interface InsightsTransition {
+  readonly factSeq: number;
+  readonly fromState?: string;
+  readonly toState: string;
+  readonly occurredAtUnixMs: number;
+}
 /** Response to a v2 POST /access/invocations for NEW and EXISTING reservations. IDEMPOTENCY_CONFLICT, IDEMPOTENCY_KEY_IN_USE and EXPIRED_KEY are 409 errors with that code and carry nothing else. requestState is present with an ASK outcome for an MRTR client. */
 export interface InvocationAdmission {
   readonly invocationId: string;
@@ -400,6 +852,7 @@ export interface InvocationPermitClaims {
   readonly approvalIds: ReadonlyArray<string>;
   readonly deadlineUnixMs: number;
   readonly mcpVerification?: McpPermitVerification;
+  readonly effectConsent?: EffectConsentBinding;
 }
 /** Tool Host result to Control (effects/report, v2 body), keyed by invocation and fencing token. notStarted, with outcome FAILED, reports a claim the host abandoned before any sandbox started (invocation-state-v2.md T10). */
 export interface InvocationResultReport {
@@ -408,6 +861,7 @@ export interface InvocationResultReport {
   readonly outcome: InvocationOutcome;
   readonly result?: ResultFrame;
   readonly notStarted?: RefusalReason;
+  readonly executionTier: RuntimeTier;
 }
 /** v2 body of POST /access/invocations (invocation-state-v2.md T1). The Gateway generates invocationId; Control evaluates policy, reserves the business key and decides whether a task exists. */
 export interface InvocationSubmission {
@@ -438,6 +892,21 @@ export interface InvocationTask {
   readonly packageDigest: string;
 }
 export type KeyNamespace = "AGENT" | "DELEGATED_USER" | "TENANT";
+/** Acknowledgement from a socket-authenticated component; identity is never caller supplied. */
+export interface KillAcknowledgement {
+  readonly authorizationEpoch: number;
+  readonly deliveryPath: KillDeliveryPath;
+}
+/** Current registered consumer and its latest authenticated acknowledgement, if any. */
+export interface KillComponentDelivery {
+  readonly kind: KillComponentKind;
+  readonly componentId: string;
+  readonly authorizationEpoch?: number;
+  readonly acknowledgedAtUnixMs?: number;
+  readonly deliveryPath?: KillDeliveryPath;
+}
+export type KillComponentKind = "TOOL_HOST" | "ENDPOINT" | "GATEWAY";
+export type KillDeliveryPath = "PUSH" | "CHECK_IN" | "POLL";
 /** Immutable kill event. */
 export interface KillEvent {
   readonly eventId: string;
@@ -447,6 +916,8 @@ export interface KillEvent {
   readonly reason: string;
   readonly issuedAtUnixMs: number;
   readonly signature: string;
+  readonly tenantId: string;
+  readonly authorizationEpoch: number;
 }
 /** Effective and superseded events. */
 export interface KillEventPage {
@@ -454,8 +925,49 @@ export interface KillEventPage {
   readonly recoveries: ReadonlyArray<RecoveryEvent>;
   readonly authorizationEpoch: number;
 }
+/** Immutable per-attempt Control facts returned only after online permit consumption. Absent facts are unknown and match scoped kills conservatively; empty pool/image means known not applicable. */
+export interface KillExecutionScope {
+  readonly packageId?: string;
+  readonly packageDigest: string;
+  readonly publisher?: string;
+  readonly toolId: string;
+  readonly poolId?: string;
+  readonly imageDigest?: string;
+}
 export type KillIssuer = "control" | "control-breakglass";
 export type KillMode = "STOP_NEW" | "TERMINATE";
+/** Authoritative current kill state, registered delivery status and retained archive counts. */
+export interface KillOverview {
+  readonly state: KillPush;
+  readonly components: ReadonlyArray<KillComponentDelivery>;
+  readonly retainedEventCount: number;
+  readonly archivedEventCount: number;
+  readonly observedAtUnixMs: number;
+}
+/** Immutable request and append-only reviews; no execution authority. */
+export interface KillProposal {
+  readonly id: string;
+  readonly requesterUserId: string;
+  readonly kind: KillProposalKind;
+  readonly state: KillProposalState;
+  readonly revision: number;
+  readonly authorizationEpoch: number;
+  readonly createdAtUnixMs: number;
+  readonly expiresAtUnixMs: number;
+  readonly scope?: KillScope;
+  readonly mode?: KillMode;
+  readonly reason: string;
+  readonly supersedes: ReadonlyArray<string>;
+  readonly reviews: ReadonlyArray<KillReview>;
+  readonly eventId?: string;
+}
+/** Review the exact retained proposal; reviewer identity is authenticated. */
+export interface KillProposalDecision {
+  readonly expectedRevision: number;
+  readonly approve: boolean;
+}
+export type KillProposalKind = "KILL" | "RECOVERY";
+export type KillProposalState = "PENDING" | "APPLIED" | "REJECTED" | "EXPIRED";
 /** Push to Tool Hosts and clients for running work. */
 export interface KillPush {
   readonly tenantId: string;
@@ -470,12 +982,30 @@ export interface KillRequest {
   readonly mode: KillMode;
   readonly reason: string;
 }
+/** One authenticated independent review of retained kill or recovery intent. */
+export interface KillReview {
+  readonly reviewerUserId: string;
+  readonly approved: boolean;
+  readonly reviewedAtUnixMs: number;
+}
 /** Kill target. value is absent only for TENANT. */
 export interface KillScope {
   readonly kind: KillScopeKind;
   readonly value?: string;
 }
 export type KillScopeKind = "PACKAGE" | "PACKAGE_DIGEST" | "PUBLISHER" | "TOOL" | "POOL" | "RUNTIME_IMAGE" | "TENANT";
+/** Direct HTTPS key bootstrap; never accept it from a worker or relayed push. */
+export interface KillTrustDocument {
+  readonly tenantId: string;
+  readonly authorizationEpoch: number;
+  readonly keys: ReadonlyArray<KillTrustKey>;
+}
+/** Organization fleet public key delivered only by the fixed certificate-authenticated Control origin. */
+export interface KillTrustKey {
+  readonly kid: string;
+  readonly n: string;
+  readonly e: "AQAB";
+}
 /** Lease renewal for a running ledger invocation (every lease/3). Also carries the latest progress and, while the tool waits for input, its input request (invocation-state-v2.md T6, T7). */
 export interface LeaseHeartbeat {
   readonly invocationId: string;
@@ -548,9 +1078,16 @@ export interface McpApprovedTool {
   readonly toolId: string;
   readonly upstreamName: string;
   readonly definitionDigest: string;
+  readonly effectPolicy: McpEffectPolicy;
 }
 export type McpAuthScheme = "BEARER" | "HEADER";
 export type McpCheckFailure = "PIN_MISMATCH" | "TLS_ERROR" | "UPSTREAM_UNREACHABLE" | "UPSTREAM_ERROR" | "PROTOCOL_ERROR" | "SCAN_LIMIT_EXCEEDED" | "DEADLINE_EXCEEDED" | "DEFINITION_CHANGED" | "TOOL_MISSING" | "SERVER_CHANGED";
+/** Explicit operator review for one native MCP business call. Upstream annotations do not confer effect authority. */
+export interface McpEffectPolicy {
+  readonly classification: EffectClassification;
+  readonly consentRequired: boolean;
+  readonly acknowledgedUnfencedRisk: boolean;
+}
 export type McpName = string;
 /** Freshness evidence an invocation permit carries for an MCP_PROXY tool. */
 export interface McpPermitVerification {
@@ -706,6 +1243,7 @@ export type McpTaskStatus = "working" | "input_required" | "completed" | "failed
 export interface McpToolApproval {
   readonly upstreamName: string;
   readonly name: string;
+  readonly effectPolicy: McpEffectPolicy;
 }
 /** A snapshot tool: the upstream definition and its definition digest (tool-sdk/conformance/mcp-proxy). */
 export interface McpToolDefinition {
@@ -737,6 +1275,81 @@ export interface McpVerification {
 export type McpVerificationStatus = "CURRENT" | "UNVERIFIED";
 export type MissingKeyPolicy = "REJECT" | "ASK" | "ALLOW_WITH_DEDUPE";
 export type NamespacePrefix = string;
+/** ADR 075 NativeFileAck; only protected qualified filesystem broker evidence. */
+export interface NativeFileAck {
+  readonly accepted: true;
+}
+/** Current installed file-only candidate; metadata is not execution authority. */
+export interface NativeFileCandidate {
+  readonly deviceId: string;
+  readonly toolId: string;
+  readonly managedDigest: string;
+  readonly imageDigest: string;
+  readonly writeAccess: boolean;
+}
+/** Bounded metadata for explicit operator qualification. */
+export interface NativeFileCandidatePage {
+  readonly items: ReadonlyArray<NativeFileCandidate>;
+}
+/** ADR 075 NativeFileEffectBegin; only protected qualified filesystem broker evidence. */
+export interface NativeFileEffectBegin {
+  readonly requestId: string;
+  readonly leaseId: string;
+  readonly fencingToken: string;
+  readonly ordinal: number;
+  readonly intent: NativeFileIntent;
+}
+/** ADR 075 NativeFileEffectGrant; only protected qualified filesystem broker evidence. */
+export interface NativeFileEffectGrant {
+  readonly effectId: string;
+  readonly intentDigest: string;
+}
+/** ADR 075 NativeFileEffectReceipt; only protected qualified filesystem broker evidence. */
+export interface NativeFileEffectReceipt {
+  readonly requestId: string;
+  readonly leaseId: string;
+  readonly fencingToken: string;
+  readonly effectId: string;
+  readonly beforeSha256?: string;
+  readonly afterSha256: string;
+}
+/** ADR 075 NativeFileIntent; only protected qualified filesystem broker evidence. */
+export interface NativeFileIntent {
+  readonly operation: NativeFileOperation;
+  readonly path: string;
+  readonly destination?: string;
+  readonly contentSha256?: string;
+}
+export type NativeFileOperation = "WRITE" | "RENAME";
+/** ADR 075 NativeFileQualification; only protected qualified filesystem broker evidence. */
+export interface NativeFileQualification {
+  readonly deviceId: string;
+  readonly deviceGroupId: string;
+  readonly imageDigest: string;
+  readonly expiresAtUnixMs: number;
+  readonly acknowledgedRisk: "UNFENCED_FILESYSTEM";
+}
+/** ADR 075 NativeFileScopeClosed; only protected qualified filesystem broker evidence. */
+export interface NativeFileScopeClosed {
+  readonly requestId: string;
+  readonly leaseId: string;
+  readonly fencingToken: string;
+}
+/** Control-created stamp for an immutable generated MCP tool policy; not accepted from approval or package authors. */
+export interface NativeMcpEffectReview {
+  readonly toolId: string;
+  readonly policy: McpEffectPolicy;
+  readonly reviewedBy: string;
+  readonly reviewedAtUnixMs: number;
+}
+/** Current native endpoint consumption: accepted invocation, live lease and frozen kill facts from one Control transaction. Not a Tool Host admission response. */
+export interface NativePermitConsumed {
+  readonly invocation: V1.EnterpriseInvocation;
+  readonly fencingToken: string;
+  readonly leaseExpiresAtUnixMs: number;
+  readonly authorizationEpoch: number;
+  readonly killScope: KillExecutionScope;
+}
 /** Version requirements checked at enable. */
 export interface PackageCompatibility {
   readonly contractsVersion: string;
@@ -769,6 +1382,7 @@ export interface PackageDeploymentRequest {
   readonly deviceGroupIds?: ReadonlyArray<string>;
   readonly privateRanges?: ReadonlyArray<PrivateRangeApproval>;
   readonly destinationTls?: Record<string, unknown>;
+  readonly effectPolicies?: ReadonlyArray<RouteEffectPolicy>;
 }
 /** Enable exactly the reviewed digest with this binding. */
 export interface PackageEnableRequest {
@@ -783,7 +1397,7 @@ export interface PackageLimits {
   readonly maxTools: number;
   readonly maxDescriptorBytes: number;
 }
-/** Package manifest v2. v1 manifests stay readable and are upgraded on read. */
+/** Current package manifest. Earlier formats are rejected without conversion. */
 export interface PackageManifest {
   readonly schemaVersion: 2;
   readonly kind: PackageKind;
@@ -794,6 +1408,7 @@ export interface PackageManifest {
   readonly compatibility: PackageCompatibility;
   readonly runtimes: ReadonlyArray<RuntimeDeclaration>;
   readonly tools: ReadonlyArray<ToolDefinition>;
+  readonly triggers?: ReadonlyArray<TriggerDefinition>;
   readonly descriptorSetDigest: string;
   readonly artifacts: ReadonlyArray<PackagedArtifact>;
   readonly credentialReferences: ReadonlyArray<string>;
@@ -838,11 +1453,13 @@ export interface PackagedArtifact {
   readonly runtimeId?: string;
 }
 export type Permission = "HTTP_ROUTE" | "TCP" | "CREDENTIALS_IN_SANDBOX" | "USER_SECRET" | "TOKEN_EXCHANGE" | "CONNECTION" | "DEVICE_FILES_READ" | "DEVICE_FILES_WRITE";
-/** Successful consumption. */
+/** Successful consumption with current authorization epoch and immutable per-attempt revocation scope. */
 export interface PermitConsumed {
   readonly invocationId: string;
   readonly fencingToken: string;
   readonly leaseExpiresAtUnixMs: number;
+  readonly authorizationEpoch: number;
+  readonly killScope: KillExecutionScope;
 }
 /** Tool Host or device consumes the single-use nonce; returns the fencing token. */
 export interface PermitConsumption {
@@ -908,7 +1525,7 @@ export interface ProfileChange {
   readonly packageDigest?: string;
 }
 export type ProfileChangeKind = "ADDED" | "CHANGED" | "REMOVED";
-/** One package the profile requires, pinned to an exact version. A MARKETPLACE entry must also pin its package digest; a PREBUILT_CORE entry resolves its digest from the sealed image lock, and a declared digest must equal it. hostIds names the Tool Hosts that receive its eligible ServerTool exports; ClientTool exports never deploy to a Tool Host. deviceGroupIds names the device groups whose active, approved devices receive its device-runnable exports as a signed client release (ADR 026), including devices that join later. An entry that activates exports needs hostIds or deviceGroupIds. bindingIds have their allowed package digests set to exactly the profile packages that name them. */
+/** One package the profile requires, pinned to an exact version. A MARKETPLACE entry must also pin its package digest; a PREBUILT_CORE entry resolves its digest from the sealed image lock, and a declared digest must equal it. hostIds names the Tool Hosts that receive its eligible ServerTool exports; ClientTool exports never deploy to a Tool Host. deviceGroupIds names eligible groups for one durably selected profile device receiving its device-runnable exports as a signed client release (ADR 026). One selected device must belong to at least one enabled group in each package group list, with no automatic failover. An entry that activates exports needs hostIds or deviceGroupIds. bindingIds have their allowed package digests set to exactly the profile packages that name them. triggers declares client trigger assignments of its exports for those device groups. */
 export interface ProfilePackage {
   readonly packageId: string;
   readonly source: ProfilePackageSource;
@@ -920,8 +1537,9 @@ export interface ProfilePackage {
   readonly globals?: Record<string, unknown>;
   readonly tools?: ReadonlyArray<ProfileToolActivation>;
   readonly bindingIds?: ReadonlyArray<string>;
+  readonly triggers?: ReadonlyArray<ProfileTrigger>;
 }
-export type ProfilePackageSource = "PREBUILT_CORE" | "MARKETPLACE";
+export type ProfilePackageSource = "PREBUILT_CORE" | "MARKETPLACE" | "BUNDLE";
 /** A call the deployment makes through the Gateway, as the named agent, to declare the profile ready. Arguments are explicit; expected names fields the structured result must contain with these exact values. */
 export interface ProfileReadinessCase {
   readonly toolId: string;
@@ -933,6 +1551,13 @@ export interface ProfileReadinessCase {
 export interface ProfileToolActivation {
   readonly toolId: string;
   readonly toolGroupId: string;
+}
+/** A client trigger assignment colocated with the profile device packages on one persistently selected eligible device. Independently managed group membership remains a live constraint. */
+export interface ProfileTrigger {
+  readonly assignment: string;
+  readonly triggerId: string;
+  readonly config: Record<string, unknown>;
+  readonly desiredState?: TriggerDesiredState;
 }
 /** Progress frame. */
 export interface ProgressFrame {
@@ -959,6 +1584,7 @@ export interface ProvisioningPackageStatus {
   readonly deviceGroupIds?: ReadonlyArray<string>;
   readonly deviceIds?: ReadonlyArray<string>;
   readonly globalsDigest?: string;
+  readonly triggerAssignments?: ReadonlyArray<string>;
 }
 export type ProvisioningState = "READY" | "PENDING" | "FAILED";
 /** Persisted outcome of the latest profile application. state is READY only when every required package is READY. */
@@ -976,7 +1602,7 @@ export interface ProvisioningStatus {
 export interface ProvisioningStatusPage {
   readonly items: ReadonlyArray<ProvisioningStatus>;
 }
-export type ProvisioningStep = "VALIDATE" | "IMPORT" | "DEPLOY" | "RELEASE" | "ROLLOUT" | "ACTIVATE" | "DONE";
+export type ProvisioningStep = "VALIDATE" | "IMPORT" | "DEPLOY" | "RELEASE" | "ROLLOUT" | "ACTIVATE" | "ASSIGN" | "DONE";
 /** Supersedes kills after two-person review. Issuer is always control. */
 export interface RecoveryEvent {
   readonly eventId: string;
@@ -985,7 +1611,17 @@ export interface RecoveryEvent {
   readonly reviewers: ReadonlyArray<string>;
   readonly issuedAtUnixMs: number;
   readonly signature: string;
+  readonly tenantId: string;
+  readonly authorizationEpoch: number;
 }
+/** Bounded current-only preflight. Opaque cursors fence a changed tenant directory; observed facts never authorize a resend. */
+export interface RecoveryPreflightPage {
+  readonly items: ReadonlyArray<ToolRecoveryReadiness>;
+  readonly nextCursor?: string;
+  readonly observedAtUnixMs: number;
+  readonly buildMode: "CURRENT_ONLY";
+}
+export type RecoveryReadinessReason = "ELIGIBLE" | "DISABLED" | "MISSING_PROFILE" | "PROFILE_CHANGED" | "NO_WRITE_ROUTES" | "UNREVIEWED_ROUTE" | "MISSING_GUARANTEE" | "REVIEW_EXPIRED" | "INDEPENDENT_REVIEW_REQUIRED" | "UNSUPPORTED_CREDENTIAL" | "UNQUALIFIED_EXECUTOR";
 /** Request a reviewed recovery event. */
 export interface RecoveryRequest {
   readonly supersedes: ReadonlyArray<string>;
@@ -1058,6 +1694,36 @@ export interface RouteDeclaration {
   readonly streaming: Streaming;
   readonly timeoutMs: number;
   readonly auth?: string;
+}
+/** Tool configuration review binds the exact declaration to an immutable profile/route. Direct or self-reviewed metadata is insufficient. */
+export interface RouteDedupeConfiguration {
+  readonly profileDigest: string;
+  readonly routeId: string;
+  readonly guarantee: TargetDedupeGuarantee;
+}
+/** Operator-reviewed generic route intent. Financial/destructive and declared consent-required routes require immutable exact-effect approval and atomic slot authority. */
+export interface RouteEffectPolicy {
+  readonly routeId: string;
+  readonly classification: EffectClassification;
+  readonly consentRequired: boolean;
+  readonly acknowledgedUnfencedRisk: boolean;
+  readonly intent: EffectIntentBlueprint;
+  readonly targetDedupeGuarantee?: TargetDedupeGuarantee;
+  readonly fencedTarget?: FencedTarget;
+  readonly authoritativeResponse?: boolean;
+}
+/** Review stamp created by Control, never accepted from package or worker input. */
+export interface RouteEffectReview {
+  readonly policy: RouteEffectPolicy;
+  readonly reviewedBy: string;
+  readonly reviewedAtUnixMs: number;
+}
+/** Current reviewed contract facts for one write route; no operation-specific retry authority. */
+export interface RouteRecoveryReadiness {
+  readonly routeId: string;
+  readonly reason: RecoveryReadinessReason;
+  readonly lookupAvailable: boolean;
+  readonly reviewExpiresAtUnixMs?: number;
 }
 /** One retained run-response event. cursor is assigned by Control and orders replay; timestamps are display data only. */
 export interface RunEvent {
@@ -1182,9 +1848,15 @@ export interface ServiceProfile {
   readonly destinations: ReadonlyArray<ServiceDestination>;
   readonly routes: ReadonlyArray<RouteDeclaration>;
   readonly privateRanges: ReadonlyArray<PrivateRangeApproval>;
+  readonly effectReviews?: ReadonlyArray<RouteEffectReview>;
+  readonly nativeMcpEffects?: ReadonlyArray<NativeMcpEffectReview>;
 }
 export type ServiceRoute = RouteDeclaration;
 export type Sha256 = string;
+/** JWS with the fixed toolgate-effect-grant-v1 type; not interchangeable with admission or service permits. */
+export interface SignedEffectGrant {
+  readonly jws: string;
+}
 /** Compact JWS over InvocationPermitClaims. */
 export interface SignedInvocationPermit {
   readonly jws: string;
@@ -1193,8 +1865,50 @@ export interface SignedInvocationPermit {
 export interface SignedTenantDiscovery {
   readonly jws: string;
 }
+/** Response of GET /api/control/v1/endpoint/triggers/desired. */
+export interface SignedTriggerDesiredDocument {
+  readonly document: string;
+}
 export type Slug = string;
 export type Streaming = "NONE" | "RESPONSE" | "BIDIRECTIONAL";
+/** Authenticated target consumption of an exact accepted request, after its durable local claim commits. Replays return status only. */
+export interface TargetClaimConsumption {
+  readonly grant: SignedEffectGrant;
+  readonly claimToken: string;
+  readonly httpRequestDigest: string;
+  readonly executorKeySha256: string;
+}
+export type TargetDedupeDifferentBody = "REJECT" | "REPLAY_FIRST";
+/** Explicit operator-reviewed target contract; its presence alone never authorizes resend. */
+export interface TargetDedupeGuarantee {
+  readonly documentationUrl: string;
+  readonly retentionMs: number;
+  readonly scope: TargetDedupeScope;
+  readonly scopeBindingDigest: string;
+  readonly differentBody: TargetDedupeDifferentBody;
+  readonly reviewExpiresAtUnixMs: number;
+  readonly header: string;
+  readonly credentialVersion?: number;
+  readonly statusRouteId?: string;
+}
+export type TargetDedupeScope = "GLOBAL" | "ACCOUNT" | "API_KEY";
+/** Scoped operator result for one read-only target lookup. Effect status does not imply whole-operation completion; no target key, receipt or credential is exposed. */
+export interface TargetEffectLookupResult {
+  readonly invocationId: string;
+  readonly effectId: string;
+  readonly state: TargetEffectStatus;
+  readonly outcomeRevision: number;
+  readonly evidenceDigest?: string;
+}
+export type TargetEffectStatus = "UNKNOWN" | "PENDING" | "COMPLETED" | "FAILED";
+/** Current target lookup response. Terminal evidence must match the stored key/body and include a stable business receipt and result digest; unknown/pending never authorize execution. FAILED means a durable target witness that the effect was not applied; an ordinary failed HTTP/business response is insufficient. */
+export interface TargetEffectStatusReply {
+  readonly key: string;
+  readonly state: TargetEffectStatus;
+  readonly bodyDigest?: string;
+  readonly businessReceipt?: string;
+  readonly resultDigest?: string;
+}
 export type TargetKind = "TOOL_HOST_POOL" | "DEVICE_GROUP";
 /** Whether this request declared the MCP Tasks extension, and the owner digest a task would be bound to (invocation-state-v2.md §7). */
 export interface TaskCapability {
@@ -1362,6 +2076,7 @@ export interface ToolInput {
   readonly catalogRevision: string;
   readonly traceparent?: string;
   readonly fencingToken?: string;
+  readonly executionContext?: ExecutionContext;
 }
 export type ToolKind = "SERVER" | "CLIENT";
 /** Tool resource requests; each at most the platform ceiling (platform-requirements.md §13.5). */
@@ -1373,6 +2088,16 @@ export interface ToolLimits {
 }
 export type ToolLocalName = string;
 export type ToolReconciliation = "DOWNSTREAM_IDEMPOTENCY" | "STATUS_LOOKUP" | "MANUAL";
+/** Fresh-build preflight for tools declaring downstream idempotency. Eligibility is configured capability only; each retry independently needs qualified complete history, current policy/consent and its original window. No key, receipt or credential is exposed. */
+export interface ToolRecoveryReadiness {
+  readonly tenantId: string;
+  readonly toolId: string;
+  readonly name: string;
+  readonly automaticResendEligible: boolean;
+  readonly effectiveMethod: V1.ReconciliationMethod;
+  readonly reason: RecoveryReadinessReason;
+  readonly routes: ReadonlyArray<RouteRecoveryReadiness>;
+}
 /** Declared configuration and identity inputs. */
 export interface ToolVariables {
   readonly globals: ReadonlyArray<GlobalDeclaration>;
@@ -1380,7 +2105,1091 @@ export interface ToolVariables {
   readonly claims: ReadonlyArray<ClaimDeclaration>;
 }
 export type TransitionActor = "GATEWAY" | "CONTROL" | "TOOL_HOST" | "CLIENT" | "ADMIN";
+/** Every emit of this process up to emitSeq is resolved at Control. */
+export interface TriggerAcceptedUpToFrame {
+  readonly kind: "ACCEPTED_UPTO";
+  readonly emitSeq: number;
+}
+/** Declarative assignment resource (plan 9.1). */
+export interface TriggerAssignment {
+  readonly apiVersion: "toolgate.olo/v1";
+  readonly kind: "TriggerAssignment";
+  readonly metadata: TriggerAssignmentMetadata;
+  readonly spec: TriggerAssignmentSpec;
+  readonly status: TriggerAssignmentStatus;
+}
+/** One assignment condition. */
+export interface TriggerAssignmentCondition {
+  readonly type: TriggerAssignmentConditionType;
+  readonly status: TriggerConditionStatus;
+  readonly reason: string;
+  readonly message?: string;
+  readonly lastTransitionTime: string;
+}
+export type TriggerAssignmentConditionType = "Available" | "Progressing";
+/** Body of POST /api/control/v1/triggers/assignments. */
+export interface TriggerAssignmentCreate {
+  readonly name: string;
+  readonly labels?: ReadonlyArray<TriggerLabel>;
+  readonly spec: TriggerAssignmentSpec;
+}
+/** Server-assigned assignment metadata. */
+export interface TriggerAssignmentMetadata {
+  readonly name: string;
+  readonly uid: string;
+  readonly generation: number;
+  readonly configRevision: number;
+  readonly resourceVersion: string;
+  readonly labels: ReadonlyArray<TriggerLabel>;
+  readonly createdAtUnixMs: number;
+  readonly updatedAtUnixMs: number;
+}
+export type TriggerAssignmentName = string;
+/** One page of assignments. */
+export interface TriggerAssignmentPage {
+  readonly items: ReadonlyArray<TriggerAssignment>;
+  readonly nextPageToken?: string;
+}
+/** Result of an assignment mutation, or of its dry run. */
+export interface TriggerAssignmentResult {
+  readonly assignment: TriggerAssignment;
+  readonly dryRun: boolean;
+  readonly changes: ReadonlyArray<TriggerInstanceChange>;
+}
+/** Desired assignment of one trigger definition (plan 9.1). */
+export interface TriggerAssignmentSpec {
+  readonly trigger: string;
+  readonly packageVersion: string;
+  readonly target: TriggerTarget;
+  readonly config: Record<string, unknown>;
+  readonly globals?: Record<string, unknown>;
+  readonly desiredState: TriggerDesiredState;
+  readonly strategy?: TriggerRolloutStrategy;
+}
+/** Observed assignment status. */
+export interface TriggerAssignmentStatus {
+  readonly observedGeneration: number;
+  readonly instances: TriggerInstanceCounts;
+  readonly conditions: ReadonlyArray<TriggerAssignmentCondition>;
+}
+/** Barrier advanced to that checkpoint at that level. */
+export interface TriggerCheckpointAckFrame {
+  readonly kind: "CHECKPOINT_ACK";
+  readonly checkpointId: number;
+  readonly level: TriggerCheckpointLevel;
+}
+export type TriggerCheckpointBody = string;
+/** Explicit checkpoint; subject to the same barrier as position. */
+export interface TriggerCheckpointFrame {
+  readonly kind: "CHECKPOINT";
+  readonly checkpointId: number;
+  readonly afterEmitSeq: number;
+  readonly state: string;
+}
+export type TriggerCheckpointLevel = "LOCAL" | "ACCEPTED";
+/** Committed checkpoint of one instance. */
+export interface TriggerCheckpointMetadata {
+  readonly instanceId: string;
+  readonly leaseEpoch: number;
+  readonly afterOutboxSeq: number;
+  readonly level: TriggerCheckpointLevel;
+  readonly version: number;
+  readonly digest: string;
+  readonly sizeBytes: number;
+  readonly chunkCount: number;
+}
+/** Checkpoint metadata changed since the last ack; the body is inline only up to 4 KiB (plan 8.6). */
+export interface TriggerCheckpointReport {
+  readonly instanceId: string;
+  readonly leaseEpoch: number;
+  readonly afterOutboxSeq: number;
+  readonly level: TriggerCheckpointLevel;
+  readonly version: number;
+  readonly digest: string;
+  readonly sizeBytes: number;
+  readonly inline?: string;
+}
+/** Started upload. */
+export interface TriggerCheckpointUpload {
+  readonly uploadId: string;
+  readonly chunkBytes: 65536;
+  readonly expiresAtUnixMs: number;
+}
+/** Start a checkpoint upload; idempotent on (instanceId, version). */
+export interface TriggerCheckpointUploadRequest {
+  readonly version: number;
+  readonly leaseEpoch: number;
+  readonly afterOutboxSeq: number;
+  readonly level: TriggerCheckpointLevel;
+  readonly sizeBytes: number;
+  readonly digest: string;
+}
+export type TriggerClassification = "PUBLIC" | "INTERNAL" | "CONFIDENTIAL" | "RESTRICTED";
+/** CloudEvents 1.0 JSON envelope written by the supervisor; authors never set source, type, dataschema or tg* attributes (plan 6.4). */
+export interface TriggerCloudEvent {
+  readonly specversion: "1.0";
+  readonly id: string;
+  readonly source: string;
+  readonly type: string;
+  readonly subject?: string;
+  readonly time?: string;
+  readonly datacontenttype: "application/json";
+  readonly dataschema?: string;
+  readonly data: unknown;
+  readonly tgleaseepoch: number;
+  readonly tgsequence: number;
+  readonly tgkind: TriggerEventKind;
+  readonly traceparent?: string;
+}
+/** One instance condition. */
+export interface TriggerCondition {
+  readonly type: TriggerConditionType;
+  readonly status: TriggerConditionStatus;
+  readonly reason: string;
+  readonly message?: string;
+  readonly lastTransitionTime: string;
+}
+export type TriggerConditionStatus = "True" | "False" | "Unknown";
+export type TriggerConditionType = "Installed" | "Leased" | "Ready" | "Degraded" | "Reconciled" | "Stale" | "Unexpected";
+export type TriggerConsumerKind = "SUBSCRIPTION" | "ACTION" | "TEST";
+/** Monotonic counters for the current process lifetime of one instance. */
+export interface TriggerCounters {
+  readonly emitted: number;
+  readonly rejected: number;
+  readonly dropped: number;
+  readonly emitTimeouts?: number;
+  readonly restarts: number;
+  readonly brokerCalls?: number;
+  readonly possibleLossOnCrash?: number;
+}
+export type TriggerCursor = string;
+/** Tenant fail-closed defaults for unlabelled data, per integration kind (plan 12.3). A default may be raised, never lowered below the shipped value. */
+export interface TriggerDefaultClassifications {
+  readonly sdkPackage: TriggerClassification;
+  readonly mcpProxy: TriggerClassification;
+  readonly external: TriggerClassification;
+  readonly unknown: TriggerClassification;
+}
+/** Trigger export (ADR 058, plan 5.9): the signed trigger descriptor plus packaging members outside the digest. Trigger names share the package export namespace with tools. */
+export interface TriggerDefinition {
+  readonly descriptor: TriggerDescriptor;
+  readonly triggerDescriptorDigest: string;
+  readonly runtimeId: string;
+  readonly entryPoint: string;
+  readonly artifactIds: ReadonlyArray<string>;
+}
+/** One page of definitions. */
+export interface TriggerDefinitionPage {
+  readonly items: ReadonlyArray<TriggerDefinitionRecord>;
+  readonly nextPageToken?: string;
+}
+/** A trigger export of an uploaded package version (plan 10.2). */
+export interface TriggerDefinitionRecord {
+  readonly triggerId: string;
+  readonly packageId: string;
+  readonly packageVersion: string;
+  readonly packageDigest: string;
+  readonly triggerDescriptorDigest: string;
+  readonly descriptor: TriggerDescriptor;
+  readonly securityDelta: ReadonlyArray<SecurityDeltaItem>;
+}
+/** One delivery of a routed event to one consumer. */
+export interface TriggerDelivery {
+  readonly deliveryId: string;
+  readonly consumer: TriggerDeliveryConsumer;
+  readonly cursor: string;
+  readonly eventSource: string;
+  readonly eventId: string;
+  readonly eventType: string;
+  readonly assignment: string;
+  readonly state: TriggerDeliveryState;
+  readonly attempts: number;
+  readonly createdAtUnixMs: number;
+  readonly updatedAtUnixMs: number;
+  readonly nextAttemptAtUnixMs?: number;
+  readonly reason?: string;
+}
+/** The consumer of a delivery. */
+export interface TriggerDeliveryConsumer {
+  readonly kind: TriggerConsumerKind;
+  readonly name: string;
+}
+/** One page of deliveries. */
+export interface TriggerDeliveryPage {
+  readonly items: ReadonlyArray<TriggerDelivery>;
+  readonly nextPageToken?: string;
+}
+export type TriggerDeliveryState = "Pending" | "InFlight" | "Delivered" | "RetryWait" | "Held" | "Superseded" | "DeadLettered" | "Skipped";
+/** Signed semantic descriptor of one trigger export (plan 5.9). */
+export interface TriggerDescriptor {
+  readonly kind: TriggerKind;
+  readonly triggerId: string;
+  readonly mode: TriggerMode;
+  readonly executors: ReadonlyArray<TriggerExecutor>;
+  readonly eventType: string;
+  readonly lossTolerant?: boolean;
+  readonly configSchema: Record<string, unknown>;
+  readonly eventSchema: Record<string, unknown>;
+  readonly checkpointSchemaVersion: number;
+  readonly sourceReplay: TriggerSourceReplay;
+  readonly schedule: TriggerSchedule;
+  readonly limits: TriggerLimits;
+  readonly overflow: TriggerOverflow;
+  readonly onTerminalRejection: TriggerTerminalRejectionPolicy;
+  readonly snapshot?: TriggerSnapshotCapacity;
+  readonly routes?: ReadonlyArray<string>;
+  readonly tcpDestinations?: ReadonlyArray<string>;
+  readonly secrets?: ReadonlyArray<string>;
+  readonly permissions?: ReadonlyArray<string>;
+  readonly tiers?: ReadonlyArray<string>;
+  readonly selfTests?: ReadonlyArray<string>;
+}
+/** Signed desired trigger state for one executor; the payload of a compact JWS by the organization deployment key. */
+export interface TriggerDesiredDocument {
+  readonly formatVersion: 1;
+  readonly tenantId: string;
+  readonly executorId: string;
+  readonly executor: TriggerExecutor;
+  readonly generation: number;
+  readonly issuedAtUnixMs: number;
+  readonly expiresAtUnixMs: number;
+  readonly instances: ReadonlyArray<TriggerDesiredInstance>;
+}
+/** One resolved instance in the desired document (plan 8.1). */
+export interface TriggerDesiredInstance {
+  readonly instanceId: string;
+  readonly triggerId: string;
+  readonly packageDigest: string;
+  readonly triggerDescriptorDigest: string;
+  readonly configRevision: number;
+  readonly config: Record<string, unknown>;
+  readonly bindingDigest: string;
+  readonly desiredState: TriggerDesiredState;
+}
+export type TriggerDesiredJws = string;
+export type TriggerDesiredState = "Running" | "Paused" | "Stopped";
+export type TriggerDesiredStateSource = string;
+/** Control-side terminal rejection of one record. */
+export interface TriggerDisposition {
+  readonly instanceId: string;
+  readonly leaseEpoch: number;
+  readonly outboxSeq: number;
+  readonly id: string;
+  readonly disposition: TriggerDispositionKind;
+  readonly reason: string;
+}
+export type TriggerDispositionKind = "REJECTED_TERMINAL";
+/** Control's terminal disposition of a stored record: a loss record, or a Control-side rejection on re-validation (plan 6.6). */
+export interface TriggerDispositionView {
+  readonly disposition: TriggerDispositionKind;
+  readonly reason: string;
+}
+/** Completes or fails one emit() future. */
+export interface TriggerEmitAckFrame {
+  readonly kind: "EMIT_ACK";
+  readonly emitSeq: number;
+  readonly status: TriggerEmitStatus;
+  readonly reason?: string;
+  readonly outboxSeq?: number;
+}
+/** One event; the supervisor wraps it in the CloudEvents envelope. */
+export interface TriggerEmitFrame {
+  readonly kind: "EMIT";
+  readonly emitSeq: number;
+  readonly id?: string;
+  readonly subject?: string;
+  readonly time?: string;
+  readonly data: unknown;
+  readonly position?: string;
+}
+export type TriggerEmitStatus = "LOCAL_DURABLE" | "RETRYABLE_REJECTION" | "TERMINAL_REJECTION";
+export type TriggerEventId = string;
+export type TriggerEventKind = "fired" | "state" | "rejected";
+/** One page of an instance's stored records, in (leaseEpoch, outboxSeq) order. */
+export interface TriggerEventPage {
+  readonly items: ReadonlyArray<TriggerStoredEvent>;
+  readonly nextPageToken?: string;
+}
+export type TriggerEventType = string;
+export type TriggerExecutor = "SERVER" | "CLIENT";
+export type TriggerExecutorId = string;
+/** Last frame on a clean stop. */
+export interface TriggerExitFrame {
+  readonly kind: "EXIT";
+  readonly code: number;
+}
+export type TriggerFrameKind = "TRIGGER_START" | "EMIT_ACK" | "ACCEPTED_UPTO" | "CHECKPOINT_ACK" | "RECONCILE" | "PAUSE" | "RESUME" | "STOP" | "READY" | "EMIT" | "CHECKPOINT" | "HEALTH" | "HEARTBEAT" | "EXIT";
+/** From reportHealth. */
+export interface TriggerHealthFrame {
+  readonly kind: "HEALTH";
+  readonly status: TriggerHealthStatus;
+  readonly reason?: string;
+}
+export type TriggerHealthStatus = "HEALTHY" | "DEGRADED" | "UNHEALTHY";
+/** Sent every 10 s by the SDK runtime. */
+export interface TriggerHeartbeatFrame {
+  readonly kind: "HEARTBEAT";
+}
+export type TriggerId = string;
+/** One instance a mutation adds, changes or removes. */
+export interface TriggerInstanceChange {
+  readonly instanceId: string;
+  readonly executorId: string;
+  readonly change: TriggerInstanceChangeKind;
+  readonly oldDesiredState?: TriggerDesiredState;
+  readonly newDesiredState?: TriggerDesiredState;
+}
+export type TriggerInstanceChangeKind = "Added" | "Updated" | "Removed" | "Unchanged";
+/** Instances of an assignment by phase. */
+export interface TriggerInstanceCounts {
+  readonly desired: number;
+  readonly pending: number;
+  readonly starting: number;
+  readonly running: number;
+  readonly paused: number;
+  readonly stopped: number;
+  readonly failed: number;
+  readonly unsupported: number;
+  readonly stale: number;
+}
+export type TriggerInstanceId = string;
+/** One page of instances. */
+export interface TriggerInstancePage {
+  readonly items: ReadonlyArray<TriggerInstanceView>;
+  readonly nextPageToken?: string;
+}
+/** Executor snapshot entry for one held instance (plan 8.2). */
+export interface TriggerInstanceReport {
+  readonly instanceId: string;
+  readonly configRevision: number;
+  readonly leaseEpoch?: number;
+  readonly phase: TriggerPhase;
+  readonly conditions: ReadonlyArray<TriggerCondition>;
+  readonly lastEventAt?: string;
+  readonly lastReconcileAt?: string;
+  readonly counters: TriggerCounters;
+  readonly outbox: TriggerOutboxStatus;
+}
+/** Read-only instance resource (plan 9.2). */
+export interface TriggerInstanceView {
+  readonly instanceId: string;
+  readonly assignment: string;
+  readonly triggerId: string;
+  readonly executor: TriggerExecutor;
+  readonly executorId: string;
+  readonly packageDigest: string;
+  readonly triggerDescriptorDigest: string;
+  readonly configRevision: number;
+  readonly desiredState: TriggerDesiredState;
+  readonly desiredStateSource: string;
+  readonly phase: TriggerPhase;
+  readonly conditions: ReadonlyArray<TriggerCondition>;
+  readonly leaseEpoch?: number;
+  readonly lastSeenAtUnixMs?: number;
+  readonly counters?: TriggerCounters;
+  readonly outbox?: TriggerOutboxStatus;
+  readonly lastEventAt?: string;
+  readonly lastReconcileAt?: string;
+}
+export type TriggerKind = "SERVER_TRIGGER" | "CLIENT_TRIGGER";
+/** One assignment label. */
+export interface TriggerLabel {
+  readonly key: string;
+  readonly value: string;
+}
+/** Run lease for one instance (plan 7). It authorizes running and reporting only. */
+export interface TriggerLease {
+  readonly instanceId: string;
+  readonly leaseEpoch: number;
+  readonly leaseToken: string;
+  readonly expiresAtUnixMs: number;
+}
+export type TriggerLeaseToken = string;
+export type TriggerLifecycleAction = "Deploy" | "Run" | "Pause" | "Stop" | "Remove" | "Clear";
+/** Declared per-instance limits. */
+export interface TriggerLimits {
+  readonly maxEventsPerHour: number;
+  readonly maxEventBytes: number;
+  readonly maxCheckpointBytes: number;
+  readonly memoryMiB?: number;
+  readonly maxBrokerCallsPerMinute?: number;
+  readonly stopGraceMs: number;
+  readonly emitTimeoutMs?: number;
+}
+export type TriggerMessage = string;
+export type TriggerMode = "POLL" | "PUSH";
+/** Highest contiguous resolved outboxSeq for one (instance, epoch). */
+export interface TriggerOutboxAck {
+  readonly instanceId: string;
+  readonly leaseEpoch: number;
+  readonly outboxSeq: number;
+}
+/** One outbox record sent to Control, oldest unacknowledged first. */
+export interface TriggerOutboxRecord {
+  readonly instanceId: string;
+  readonly event: TriggerCloudEvent;
+}
+/** Outbox depth for one instance. */
+export interface TriggerOutboxStatus {
+  readonly depth: number;
+  readonly oldestAgeMs: number;
+}
+export type TriggerOverflow = "BLOCK" | "DROP_OLDEST" | "DROP_NEWEST";
+export type TriggerPageToken = string;
+/** Pause the instance. */
+export interface TriggerPauseFrame {
+  readonly kind: "PAUSE";
+}
+export type TriggerPhase = "Pending" | "Starting" | "Running" | "Paused" | "Stopped" | "Failed" | "Unsupported" | "Removed";
+/** Producer identity Control attaches from the mTLS certificate, lease and signed package; never from the payload. */
+export interface TriggerProducer {
+  readonly kind: TriggerProducerKind;
+  readonly executorId?: string;
+  readonly deviceGroups?: ReadonlyArray<string>;
+  readonly assignment: string;
+  readonly instanceId: string;
+  readonly leaseEpoch?: number;
+  readonly packageDigest?: string;
+  readonly triggerDescriptorDigest?: string;
+}
+export type TriggerProducerKind = "DEVICE" | "TOOL_HOST" | "SCHEDULE";
+/** start() completed (push) or config validated (poll). */
+export interface TriggerReadyFrame {
+  readonly kind: "READY";
+}
+export type TriggerReason = string;
+/** Run reconcile(). */
+export interface TriggerReconcileFrame {
+  readonly kind: "RECONCILE";
+}
+/** Drop the outbox entries of this lease epoch, stop the instance and resync. Records of other epochs are unaffected. */
+export interface TriggerRejection {
+  readonly instanceId: string;
+  readonly leaseEpoch: number;
+  readonly reason: TriggerRejectionReason;
+}
+export type TriggerRejectionReason = "UnknownInstance" | "NotAssigned" | "StaleLeaseEpoch" | "StaleConfigRevision";
+/** Resume the instance. */
+export interface TriggerResumeFrame {
+  readonly kind: "RESUME";
+}
+/** Retryable rejection; records from fromOutboxSeq are kept and re-sent. */
+export interface TriggerRetryLater {
+  readonly instanceId: string;
+  readonly leaseEpoch: number;
+  readonly fromOutboxSeq: number;
+  readonly retryAfterMs: number;
+}
+/** Revoked lease. */
+export interface TriggerRevocation {
+  readonly instanceId: string;
+  readonly reason: TriggerRevocationReason;
+}
+export type TriggerRevocationReason = "AssignmentStopped" | "AssignmentRemoved" | "PackageSuspended" | "KillSwitch" | "ExecutorDeregistered" | "DeviceRevoked" | "Compromised" | "Reassigned";
+/** Availability limit for a rolling trigger update. */
+export interface TriggerRollingUpdate {
+  readonly maxUnavailable: string;
+}
+/** Client package and configuration rollout strategy. */
+export interface TriggerRolloutStrategy {
+  readonly rollingUpdate: TriggerRollingUpdate;
+}
+/** POLL interval or PUSH resync interval. */
+export interface TriggerSchedule {
+  readonly intervalMs?: number;
+  readonly resyncIntervalMs?: number;
+}
+export type TriggerSequence = number;
+/** Tenant trigger settings (GET and PUT /api/control/v1/triggers/settings). */
+export interface TriggerSettings {
+  readonly eventRetentionDays: number;
+  readonly defaultClassification: TriggerDefaultClassifications;
+}
+/** Declared SnapshotState bounds (plan 5.6). */
+export interface TriggerSnapshotCapacity {
+  readonly capacity: number;
+  readonly maxKeyBytes: number;
+}
+/** One page of a frozen executor snapshot (plan 8.5). Pages from different generations are never combined. */
+export interface TriggerSnapshotPage {
+  readonly snapshotGeneration: number;
+  readonly snapshotDigest: string;
+  readonly page: number;
+  readonly pageCount: number;
+  readonly pageDigest: string;
+  readonly instances: ReadonlyArray<TriggerInstanceReport>;
+}
+/** Acknowledged snapshot page. */
+export interface TriggerSnapshotPageAck {
+  readonly snapshotGeneration: number;
+  readonly page: number;
+}
+export type TriggerSourceReplay = "EVENT_LOG" | "STATE_SNAPSHOT" | "NON_REPLAYABLE";
+/** First stdin line, exactly once. */
+export interface TriggerStartFrame {
+  readonly kind: "TRIGGER_START";
+  readonly triggerId: string;
+  readonly instanceId: string;
+  readonly configRevision: number;
+  readonly leaseEpoch: number;
+  readonly config: Record<string, unknown>;
+  readonly globals?: Record<string, unknown>;
+  readonly secretHandles?: ReadonlyArray<string>;
+  readonly checkpoint?: string;
+}
+/** Graceful stop. */
+export interface TriggerStopFrame {
+  readonly kind: "STOP";
+  readonly reason: string;
+  readonly graceMs: number;
+}
+/** One record Control stored for an instance (plan 6.4): the event as the executor sent it, the producer Control attached from the certificate, the lease and the signed package, and when Control received it. */
+export interface TriggerStoredEvent {
+  readonly event: TriggerCloudEvent;
+  readonly producer: TriggerProducer;
+  readonly receivedAtUnixMs: number;
+  readonly disposition?: TriggerDispositionView;
+  readonly classification?: TriggerClassification;
+}
+/** A client message on `toolgate.triggers.v1`. subscribe: subscription, optional resumeAfter. watch: sources, optional filter. ack: subscription, cursor. credit: n. unsubscribe: subscription. */
+export interface TriggerStreamClientMessage {
+  readonly type: TriggerStreamClientType;
+  readonly subscription?: string;
+  readonly resumeAfter?: string;
+  readonly sources?: TriggerSubscriptionSources;
+  readonly filter?: string;
+  readonly cursor?: string;
+  readonly n?: number;
+}
+export type TriggerStreamClientType = "subscribe" | "watch" | "ack" | "credit" | "unsubscribe";
+/** An error on the stream, with the status and code an HTTP call would get. */
+export interface TriggerStreamError {
+  readonly status: number;
+  readonly code: string;
+  readonly detail?: string;
+}
+/** A server message on `toolgate.triggers.v1`. subscribed: subscription. event: subscription (absent for watch), cursor, event. gap: subscription, fromCursor, toCursor, reason RetentionExpired. revoked: subscription, reason. error: error. */
+export interface TriggerStreamServerMessage {
+  readonly type: TriggerStreamServerType;
+  readonly subscription?: string;
+  readonly cursor?: string;
+  readonly event?: TriggerViewEvent;
+  readonly fromCursor?: string;
+  readonly toCursor?: string;
+  readonly reason?: string;
+  readonly error?: TriggerStreamError;
+}
+export type TriggerStreamServerType = "subscribed" | "event" | "gap" | "revoked" | "error";
+/** A single-use WebSocket ticket (plan 13.2), valid for 30 s, sent as the subprotocol `ticket.` followed by the ticket value. */
+export interface TriggerStreamTicket {
+  readonly ticket: string;
+  readonly expiresAtUnixMs: number;
+}
+/** Subscription resource. */
+export interface TriggerSubscription {
+  readonly apiVersion: "toolgate.olo/v1";
+  readonly kind: "TriggerSubscription";
+  readonly metadata: TriggerAssignmentMetadata;
+  readonly spec: TriggerSubscriptionSpec;
+  readonly status: TriggerSubscriptionStatus;
+}
+/** Body of POST /api/control/v1/triggers/subscriptions. */
+export interface TriggerSubscriptionCreate {
+  readonly name: string;
+  readonly spec: TriggerSubscriptionSpec;
+}
+/** One page of subscriptions. */
+export interface TriggerSubscriptionPage {
+  readonly items: ReadonlyArray<TriggerSubscription>;
+  readonly nextPageToken?: string;
+}
+export type TriggerSubscriptionPhase = "Active" | "Suspended" | "Expired";
+/** Explicit sources of a subscription (plan 13.1); there is no wildcard. Control refuses a source listed twice. */
+export interface TriggerSubscriptionSources {
+  readonly assignments: ReadonlyArray<string>;
+}
+/** A durable socket subscription (plan 13.1). */
+export interface TriggerSubscriptionSpec {
+  readonly owner?: string;
+  readonly sources: TriggerSubscriptionSources;
+  readonly filter?: string;
+  readonly includeState?: boolean;
+  readonly expiresAtUnixMs: number;
+}
+/** Subscription status. */
+export interface TriggerSubscriptionStatus {
+  readonly phase: TriggerSubscriptionPhase;
+  readonly reason?: string;
+  readonly clearance: TriggerClassification;
+  readonly ackedCursor?: string;
+}
+/** Trigger block of every executor check-in (plan 8.2, 8.5). */
+export interface TriggerSync {
+  readonly observedGeneration: number;
+  readonly snapshot?: TriggerSnapshotPage;
+  readonly checkpoints?: ReadonlyArray<TriggerCheckpointReport>;
+  readonly events?: ReadonlyArray<TriggerOutboxRecord>;
+  readonly pending: number;
+}
+/** Trigger block of the check-in ack (plan 8.3, 8.5). */
+export interface TriggerSyncAck {
+  readonly generation: number;
+  readonly maxCheckInBytes: number;
+  readonly checkInNow?: boolean;
+  readonly acked?: ReadonlyArray<TriggerOutboxAck>;
+  readonly dispositions?: ReadonlyArray<TriggerDisposition>;
+  readonly retryLater?: ReadonlyArray<TriggerRetryLater>;
+  readonly leases?: ReadonlyArray<TriggerLease>;
+  readonly revoked?: ReadonlyArray<TriggerRevocation>;
+  readonly rejected?: ReadonlyArray<TriggerRejection>;
+  readonly snapshotPages?: ReadonlyArray<TriggerSnapshotPageAck>;
+  readonly snapshotRequested?: boolean;
+}
+/** Where an assignment runs (plan 9.1). CLIENT: devices and Device Groups, minus excluded devices. Entries are unique; Control refuses repeats. */
+export interface TriggerTarget {
+  readonly executor: TriggerExecutor;
+  readonly devices?: ReadonlyArray<string>;
+  readonly deviceGroups?: ReadonlyArray<string>;
+  readonly excludeDevices?: ReadonlyArray<string>;
+  readonly requiredDeviceGroupSets?: ReadonlyArray<ReadonlyArray<string>>;
+}
+export type TriggerTerminalRejectionPolicy = "HALT" | "SKIP_AND_RECORD";
+export type TriggerTimestamp = string;
+/** A routed event as one reader may see it (plan 12.2 rule 5): the envelope always; data and subject only when the reader's clearance covers the event's label. */
+export interface TriggerViewEvent {
+  readonly specversion: "1.0";
+  readonly id: string;
+  readonly source: string;
+  readonly type: string;
+  readonly subject?: string;
+  readonly time?: string;
+  readonly data?: Record<string, unknown>;
+  readonly tgclassification: TriggerClassification;
+  readonly tgredacted: boolean;
+}
 export type UnixMs = number;
 export type ValueSource = "ENVIRONMENT" | "DATABASE" | "DEFAULT";
 export type ValueType = "STRING" | "INT" | "LONG" | "NUMBER" | "BOOLEAN" | "DATE" | "DATE_TIME" | "DURATION" | "ENUM" | "URI" | "OBJECT" | "ARRAY" | "BINARY";
 export type VariableName = string;
+/** Profile declaration for WorkflowAgentBinding; eligibility and configuration confer no runtime authority. */
+export interface WorkflowAgentBinding {
+  readonly agentId: string;
+  readonly agentGroupId: string;
+  readonly entryEligible: boolean;
+  readonly delegationAllowed: boolean;
+}
+/** Profile declaration for WorkflowAgentDefinition; eligibility and configuration confer no runtime authority. */
+export interface WorkflowAgentDefinition {
+  readonly agentId: string;
+  readonly modelGroupId: string;
+  readonly systemPrompt: string;
+  readonly contextSources: ReadonlyArray<WorkflowContextSource>;
+  readonly outputSchema: Record<string, unknown>;
+}
+export type WorkflowAgentResultMode = "CONTEXT" | "MODEL";
+/** Ordered configured agent stage; identifiers and modes are data, never executable expressions. */
+export interface WorkflowAgentStage {
+  readonly agentId: string;
+  readonly resultMode: WorkflowAgentResultMode;
+}
+/** WorkflowBundleBuild portable metadata. */
+export interface WorkflowBundleBuild {
+  readonly version: string;
+  readonly sourceCommit: string;
+  readonly build: string;
+}
+/** Logical trigger mappings restored to destination identities. */
+export interface WorkflowBundleConnection {
+  readonly id: string;
+  readonly assignment: string;
+  readonly subscription: string;
+  readonly assignmentSpec: TriggerAssignmentSpec;
+  readonly subscriptionSpec: TriggerSubscriptionSpec;
+}
+/** WorkflowBundleManifest portable metadata. */
+export interface WorkflowBundleManifest {
+  readonly format: "olo-workflow";
+  readonly version: 2;
+  readonly workflowId: string;
+  readonly sha256: string;
+  readonly referencesSha256: string;
+  readonly build?: WorkflowBundleBuild;
+  readonly connections: ReadonlyArray<WorkflowBundleConnection>;
+  readonly packages: ReadonlyArray<WorkflowBundlePackage>;
+}
+/** WorkflowBundlePackage portable metadata. */
+export interface WorkflowBundlePackage {
+  readonly packageId: string;
+  readonly version: string;
+  readonly packageDigest: string;
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly path: string;
+}
+/** Profile declaration for WorkflowConfiguration; eligibility and configuration confer no runtime authority. */
+export interface WorkflowConfiguration {
+  readonly workflowGroups: ReadonlyArray<WorkflowGroupDefinition>;
+  readonly modelGroups: ReadonlyArray<WorkflowModelGroupDefinition>;
+  readonly agentDefinitions: ReadonlyArray<WorkflowAgentDefinition>;
+  readonly workflows: ReadonlyArray<WorkflowDefinition>;
+  readonly dispatchBindings: ReadonlyArray<WorkflowDispatchBinding>;
+  readonly modelDeployments: ReadonlyArray<WorkflowModelDeployment>;
+}
+/** Bounded finish_context model proposal; never execution authority. */
+export interface WorkflowContextDecision {
+  readonly kind: "finish_context";
+}
+/** Bounded delegate model proposal; never execution authority. */
+export interface WorkflowContextDelegateDecision {
+  readonly kind: "delegate";
+  readonly agentId: string;
+  readonly inputFromAgent: string;
+}
+/** Profile declaration for WorkflowContextSource; eligibility and configuration confer no runtime authority. */
+export interface WorkflowContextSource {
+  readonly toolId: string;
+  readonly arguments: Record<string, unknown>;
+  readonly argumentBindings?: Record<string, unknown>;
+}
+/** Profile declaration for WorkflowDefinition; eligibility and configuration confer no runtime authority. */
+export interface WorkflowDefinition {
+  readonly id: string;
+  readonly versionId: string;
+  readonly workflowGroupId: string;
+  readonly modelGroupId: string;
+  readonly systemPrompt: string;
+  readonly contextSources: ReadonlyArray<WorkflowContextSource>;
+  readonly parameterSchema: Record<string, unknown>;
+  readonly resultSchema: Record<string, unknown>;
+  readonly limits: WorkflowExecutionLimits;
+  readonly agents: ReadonlyArray<WorkflowAgentBinding>;
+  readonly agentStages?: ReadonlyArray<WorkflowAgentStage>;
+  readonly deployment?: WorkflowStackDeployment;
+  readonly manualRunMode?: WorkflowRemediationMode;
+  readonly graph: WorkflowGraphSelection;
+}
+/** Bounded delegate model proposal; never execution authority. */
+export interface WorkflowDelegateDecision {
+  readonly kind: "delegate";
+  readonly agentId: string;
+  readonly input: string;
+}
+/** Profile declaration for WorkflowDispatchBinding; eligibility and configuration confer no runtime authority. */
+export interface WorkflowDispatchBinding {
+  readonly id: string;
+  readonly subscriptionUid: string;
+  readonly sourceAssignmentUid: string;
+  readonly workflowId: string;
+  readonly workflowVersionId: string;
+  readonly serviceAgentId: string;
+  readonly serviceAgentGroupId: string;
+  readonly messagePointer: string;
+  readonly remediationMode: WorkflowRemediationMode;
+}
+export type WorkflowDispatchDisposition = "ADMITTED" | "DUPLICATE" | "REJECTED" | "FILTERED";
+/** Durable admission evidence bound to this subscription UID and delivered cursor. ADMITTED requires runId; DUPLICATE returns its original durable outcome reference and runId when one exists. Terminal rejection/filtering is recorded, never inferred locally. */
+export interface WorkflowDispatchReceipt {
+  readonly subscriptionUid: string;
+  readonly cursor: string;
+  readonly admissionId: string;
+  readonly disposition: WorkflowDispatchDisposition;
+  readonly runId?: string;
+}
+/** A delivered subscription cursor for server-side workflow admission. Caller/event fields cannot select tenant, workflow, version, identity or prompts. */
+export interface WorkflowDispatchRequest {
+  readonly subscriptionUid: string;
+  readonly cursor: string;
+}
+/** Profile declaration for WorkflowExecutionLimits; eligibility and configuration confer no runtime authority. */
+export interface WorkflowExecutionLimits {
+  readonly maxSteps: number;
+  readonly maxHandoffs: number;
+  readonly maxDurationSeconds: number;
+}
+/** Bounded finish model proposal; never execution authority. */
+export interface WorkflowFinishDecision {
+  readonly kind: "finish";
+  readonly result: unknown;
+}
+/** Control-authorized immutable candidate reference. Contains no arbitrary Python, paths, secrets or live clients. */
+export interface WorkflowGraphBuildRequest {
+  readonly tenantId: string;
+  readonly profileId: string;
+  readonly profileDigest: string;
+  readonly workflowId: string;
+  readonly expectedGeneration: number;
+}
+/** Compilation receipt; this neither publishes configuration nor grants runtime authority. */
+export interface WorkflowGraphBuildResult {
+  readonly tenantId: string;
+  readonly profileId: string;
+  readonly profileDigest: string;
+  readonly workflowId: string;
+  readonly generation: number;
+  readonly specificationDigest: string;
+  readonly compilerDigest: string;
+  readonly features: ReadonlyArray<string>;
+  readonly state: "READY";
+}
+/** Reviewed immutable graph candidate read by a verified tenant runtime service. Carries configuration only, never execution credentials. */
+export interface WorkflowGraphCandidate {
+  readonly tenantId: string;
+  readonly profileId: string;
+  readonly profileDigest: string;
+  readonly workflowId: string;
+  readonly generation: number;
+  readonly graph: WorkflowGraphSelection;
+  readonly agentIds: ReadonlyArray<string>;
+}
+/** Actual JSON compiler features and disposable cache statistics. This is not a readiness or execution grant. */
+export interface WorkflowGraphCapabilities {
+  readonly entries: number;
+  readonly capacity: 128;
+  readonly compilerDigest: string;
+  readonly features: ReadonlyArray<string>;
+}
+/** Pinned operator-installed native LangGraph factory. Configuration grants no runtime authority. */
+export interface WorkflowGraphSelection {
+  readonly packageId: string;
+  readonly version: string;
+  readonly digest: string;
+  readonly entryPoint: string;
+  readonly config: Record<string, unknown>;
+}
+/** Profile declaration for WorkflowGroupDefinition; eligibility and configuration confer no runtime authority. */
+export interface WorkflowGroupDefinition {
+  readonly id: string;
+  readonly displayName: string;
+}
+/** Boolean branch destinations in the configured graph. */
+export interface WorkflowJsonBranchRoutes {
+  readonly true: string;
+  readonly false: string;
+}
+/** One edge or explicit all-predecessor join. START and END are reserved boundary names. */
+export interface WorkflowJsonEdge {
+  readonly from: ReadonlyArray<string>;
+  readonly to: string;
+}
+/** Versioned, bounded JSON topology for the installed generic LangGraph compiler. Structure alone establishes no execution authority. */
+export interface WorkflowJsonGraph {
+  readonly schemaVersion: 1;
+  readonly nodes: ReadonlyArray<WorkflowJsonNode>;
+  readonly edges: ReadonlyArray<WorkflowJsonEdge>;
+  readonly output: Record<string, unknown>;
+  readonly outputSchema: Record<string, unknown>;
+}
+/** Pure node declaration; per-run capabilities are injected by the runtime, never captured in topology. */
+export interface WorkflowJsonNode {
+  readonly id: string;
+  readonly kind: WorkflowJsonNodeKind;
+  readonly input: Record<string, unknown>;
+  readonly agentId?: string;
+  readonly toolRef?: string;
+  readonly resultMode?: WorkflowAgentResultMode;
+  readonly routes?: WorkflowJsonBranchRoutes;
+}
+export type WorkflowJsonNodeKind = "value" | "agent" | "model" | "tool" | "branch";
+/** An explicitly assigned model deployment. Only server-owned TLS origin, model name and vault reference are configuration; no provider key reaches a runner. */
+export interface WorkflowModelDeployment {
+  readonly id: string;
+  readonly origin: string;
+  readonly modelId: string;
+  readonly secretName: string;
+  readonly toolGroupId: string;
+  readonly deviceGroupId: string;
+  readonly generation: WorkflowModelGeneration;
+}
+/** Explicit bounded inference parameters selected from the pinned model deployment, never from a runner request. */
+export interface WorkflowModelGeneration {
+  readonly reasoningEffort?: string;
+  readonly maxOutputTokens: number;
+  readonly temperature: number;
+}
+/** Ordered model candidates; selection intersects this order with the pinned workflow ceiling. Only provider inference failures permit fallback; effects are never retried. */
+export interface WorkflowModelGroupDefinition {
+  readonly id: string;
+  readonly deploymentIds: ReadonlyArray<string>;
+  readonly standby?: boolean;
+}
+/** Gateway-only resolution of one authorized inference candidate, with current authority checked on every attempt. */
+export interface WorkflowModelResolveRequest {
+  readonly runId: string;
+  readonly stepToken: string;
+  readonly candidateIndex: number;
+}
+/** Private Gateway response; credentials must never be forwarded to runtime workers or logged. */
+export interface WorkflowModelResolveResponse {
+  readonly origin: string;
+  readonly modelId: string;
+  readonly credential: string;
+  readonly generation: WorkflowModelGeneration;
+  readonly deploymentId: string;
+  readonly candidateIndex: number;
+  readonly candidateCount: number;
+  readonly resultSchema: Record<string, unknown>;
+}
+/** Current tenant-scoped publication blockers, without credentials or remote payloads. Observational only; publication rechecks readiness. */
+export interface WorkflowProfileDiagnostics {
+  readonly profileId: string;
+  readonly profileDigest: string;
+  readonly blockers: ReadonlyArray<string>;
+}
+/** Workflow profile lifecycle metadata; publication requires current authorization, reviewed content and dependency readiness. */
+export interface WorkflowProfilePublishRequest {
+  readonly profileDigest: string;
+  readonly expectedGeneration: number;
+}
+/** Workflow profile lifecycle metadata; publication requires current authorization, reviewed content and dependency readiness. */
+export interface WorkflowProfileReviewRequest {
+  readonly profileDigest: string;
+}
+export type WorkflowProfileState = "DRAFT" | "REVIEWED" | "PUBLISHED";
+/** Workflow profile lifecycle metadata; publication requires current authorization, reviewed content and dependency readiness. */
+export interface WorkflowProfileStatus {
+  readonly profileId: string;
+  readonly profileDigest: string;
+  readonly state: WorkflowProfileState;
+  readonly generation: number;
+  readonly dependenciesReady: boolean;
+  readonly reviewedBy?: string;
+}
+export type WorkflowProgressKind = "NODE_COMPLETED" | "AGENT_STARTED" | "AGENT_COMPLETED" | "MODEL_STARTED" | "MODEL_COMPLETED" | "TOOL_STARTED" | "TOOL_COMPLETED" | "TOOL_FAILED";
+export type WorkflowProgressSource = "CONTROL" | "RUNTIME";
+export type WorkflowRemediationMode = "PREPARE" | "APPLY";
+/** Backend-recorded structural progress. Runtime reports do not attest tool effects or finality. */
+export interface WorkflowRunProgressEvent {
+  readonly sequence: number;
+  readonly occurredAt: string;
+  readonly source: WorkflowProgressSource;
+  readonly kind: string;
+  readonly nodeId?: string;
+  readonly subjectId?: string;
+  readonly toolRef?: string;
+}
+/** Ordered durable progress for one tenant/run; cursor advances only through returned events. */
+export interface WorkflowRunProgressPage {
+  readonly items: ReadonlyArray<WorkflowRunProgressEvent>;
+  readonly nextCursor: number;
+}
+/** Lease-authenticated structural runtime observation. No input, output, provider text or credential is retained in progress evidence. */
+export interface WorkflowRunProgressRequest {
+  readonly leaseId: string;
+  readonly leaseToken: string;
+  readonly eventId: string;
+  readonly kind: WorkflowProgressKind;
+  readonly nodeId?: string;
+  readonly subjectId?: string;
+  readonly toolRef?: string;
+}
+/** Durable acceptance receipt; it is not evidence of execution success. */
+export interface WorkflowRunStartReceipt {
+  readonly runId: string;
+  readonly profileId: string;
+  readonly profileDigest: string;
+  readonly workflowId: string;
+  readonly state: "QUEUED";
+}
+/** Explicit text input for one published bot. Backend derives service group and mode from a matching published dispatch route, otherwise manualRunMode or PREPARE. Caller-selected modes are refused; current authority and idempotency remain required. */
+export interface WorkflowRunStartRequest {
+  readonly profileDigest: string;
+  readonly expectedGeneration: number;
+  readonly entryAgentId: string;
+  readonly message: string;
+  readonly dispatchBindingId?: string;
+}
+/** Complete workflow-scoped local deployment declaration. Operator images and custody remain explicitly trusted; this grants no model or tool authority. */
+export interface WorkflowStackDeployment {
+  readonly enabled: boolean;
+  readonly runtime: WorkflowStackRuntime;
+  readonly platform: WorkflowStackPlatform;
+  readonly model: WorkflowStackModelEngine;
+  readonly source: WorkflowStackTriggerSource;
+  readonly fileAgent?: WorkflowStackFolderAgent;
+  readonly monitoring: WorkflowStackMonitoring;
+}
+/** Workflow-scoped operator deployment data; structural configuration confers no runtime authority. */
+export interface WorkflowStackFolderAgent {
+  readonly agentId: string;
+  readonly inbox: string;
+  readonly processed: string;
+  readonly output: string;
+  readonly archive: boolean;
+  readonly projection: string;
+}
+/** Workflow-scoped operator deployment data; structural configuration confers no runtime authority. */
+export interface WorkflowStackModelEngine {
+  readonly deploymentId: string;
+  readonly engine: "LLAMA_CPP";
+  readonly image: string;
+  readonly modelFile: string;
+  readonly contextSize: number;
+  readonly threads: number;
+}
+/** Workflow-scoped operator deployment data; structural configuration confers no runtime authority. */
+export interface WorkflowStackMonitoring {
+  readonly enabled: boolean;
+  readonly mode: string;
+  readonly grafanaUser: string;
+  readonly grafanaSecret: string;
+  readonly grafanaPort: number;
+  readonly prometheusPort: number;
+  readonly collectorConfig: Record<string, unknown>;
+  readonly spanSampleRatio: number;
+  readonly images: WorkflowStackMonitoringImages;
+}
+/** Explicit workflow monitoring service images; credentials remain external custody references. */
+export interface WorkflowStackMonitoringImages {
+  readonly collector: string;
+  readonly prometheus: string;
+  readonly grafana: string;
+  readonly tempo: string;
+}
+/** Workflow-scoped operator deployment data; structural configuration confers no runtime authority. */
+export interface WorkflowStackPlatform {
+  readonly quickstartImage: string;
+  readonly deviceImage: string;
+  readonly httpPort: number;
+  readonly tlsPort: number;
+  readonly registryPort: number;
+}
+/** Workflow-scoped operator deployment data; structural configuration confers no runtime authority. */
+export interface WorkflowStackRuntime {
+  readonly engine: "LANGGRAPH";
+  readonly image: string;
+}
+/** Workflow-scoped operator deployment data; structural configuration confers no runtime authority. */
+export interface WorkflowStackTriggerSource {
+  readonly subscription: string;
+  readonly assignment: string;
+  readonly packageId: string;
+  readonly version: string;
+  readonly triggerId: string;
+  readonly deviceGroupId: string;
+  readonly config: Record<string, unknown>;
+  readonly eventFilter: string;
+  readonly packageDigest?: string;
+}
+/** Bounded tool model proposal; never execution authority. */
+export interface WorkflowToolDecision {
+  readonly kind: "tool";
+  readonly toolId: string;
+  readonly arguments: Record<string, unknown>;
+}
+/** Control-owned manual-run user and admitted resource ceiling, including a universal human/secret scope when admitted under live tenant Super Admin membership. Current grants or Super Admin membership and identity must still be checked. Never accepted from an external caller. */
+export interface WorkflowUserAuthority {
+  readonly userId: string;
+  readonly principalId: string;
+  readonly identityDigest: string;
+  readonly humanScopes: ReadonlyArray<V1.EnterpriseScope>;
+  readonly secretScopes: ReadonlyArray<V1.EnterpriseScope>;
+  readonly agentScopes: ReadonlyArray<V1.EnterpriseScope>;
+  readonly agentSecretScopes: ReadonlyArray<V1.EnterpriseScope>;
+  readonly requiredScopes: ReadonlyArray<V1.EnterpriseScope>;
+}
+/** Authenticated worker capabilities. Control only leases runs pinned to this compiler and an installed graph digest; this grants no model or tool authority. */
+export interface WorkflowWorkerCapabilities {
+  readonly compilerDigest: string;
+  readonly graphDigests: ReadonlyArray<string>;
+  readonly instanceId: string;
+}

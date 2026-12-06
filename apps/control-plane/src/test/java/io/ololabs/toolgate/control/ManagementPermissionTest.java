@@ -20,10 +20,51 @@ final class ManagementPermissionTest {
  private PostgresStore setup(String... permissions){
   var store=new PostgresStore(io.ololabs.toolgate.control.fixtures.Tenants.database(SqliteState.open(directory.resolve(UUID.randomUUID()+".sqlite"))),codec);TestSupport.seed(store,codec,tenant,"root");
   store.transaction(tenant,true,tx->{var before=tx.load();var entries=new HashMap<>(before.entries());
-   TestSupport.put(entries,codec,Ids.Kind.USER,new ControlUser("viewer","Viewer",true,1L));GroupGraph.addDefault(entries,codec,Ids.Kind.USER,"viewer");
+   TestSupport.put(entries,codec,Ids.Kind.USER,new ControlUser("viewer","Viewer",true,1L, null, null, null));GroupGraph.addDefault(entries,codec,Ids.Kind.USER,"viewer");
    TestSupport.put(entries,codec,Ids.Kind.ROLE,new ControlRole("viewer-role","Viewer role",true,1L,UserRole.ADMINISTRATOR,EnterpriseRoleType.MANAGEMENT,List.of(new EnterpriseManagementRule(List.of(permissions),EnterpriseGroupType.TEAM,new GroupSelection(List.of(),true),List.of(),conditions(),null))));
-   TestSupport.put(entries,codec,Ids.Kind.TEAM,new ControlTeam("viewers","Viewers",true,1L,List.of("viewer"),List.of("viewer-role")));
+   TestSupport.put(entries,codec,Ids.Kind.TEAM,new ControlTeam("viewers","Viewers",true,1L,List.of("viewer"),List.of("viewer-role"),null));
    tx.save(before,new Directory(before.revision()+1,entries));return null;});return store;
+ }
+ @Test void tenantAnalyticsReadsOnlyTheVerifiedTenantsTaggedRowsAndRechecksPermissions(){
+  var store=setup("audit.read");packagePermissions(store,2,"audit.read");
+  var other=io.ololabs.toolgate.control.fixtures.Tenants.id("other");
+  TestSupport.seed(store,codec,other,"root");
+  long now=1_791_676_800_000L,from=now-3_600_000;
+  for(var id:List.of(tenant,other))store.transaction(id,true,tx->{
+   long count=id.equals(tenant)?3:91;
+   tx.insights().saveCell(new Insights.Cell("TOOL",io.ololabs.toolgate.contracts.v2.InsightsGranularity.HOUR,from,"same-tool","SUCCEEDED"),
+    new Insights.CellValue(count,0,0,new long[Insights.BUCKETS]));return null;});
+  var insights=new InsightsService(store,InsightsProjector.Settings.defaults(),(cursor,limit)->{throw new AssertionError("Tenant analytics must never enumerate tenants");},store::insightsMode);
+  var analytics=new TenantAnalytics(store,codec,insights);
+  var actor=new DirectoryService.Actor(tenant,"a".repeat(64),true,false,"viewer");
+  var result=analytics.overview(actor,io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,from,now,now);
+  assertEquals(tenant.value(),result.tenantId());
+  assertEquals(3,result.series().points().stream().mapToLong(p->p.count()).sum());
+  assertEquals(3,result.tools().points().stream().mapToLong(p->p.count()).sum());
+  for(var id:List.of(tenant,other))store.transaction(id,true,tx->{
+   for(String tool:List.of("same-tool","another-tool")){
+    var summary=new Insights.Summary();summary.invocationId="call-"+tool;summary.toolId=tool;summary.action="invoke";summary.state="SUCCEEDED";summary.acceptedAt=from+1;
+    tx.insights().saveSummary(summary,true);
+   }return null;});
+  var drilldown=analytics.overview(actor,io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,from,now,now,"same-tool",null);
+  assertEquals(3,drilldown.series().points().stream().mapToLong(p->p.count()).sum());
+  assertEquals(1,drilldown.invocations().items().size());
+  assertEquals(tenant.value(),drilldown.invocations().items().getFirst().tenantId());
+  assertEquals("same-tool",drilldown.invocations().items().getFirst().toolId());
+  var missing=analytics.overview(actor,io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,from,now,now,"missing-tool",null);
+  assertTrue(missing.series().points().isEmpty());assertTrue(missing.invocations().items().isEmpty());
+  for(long skew:List.of(1_000L,300_000L)){
+   var ahead=analytics.overview(actor,io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,from,now+skew,now);
+   assertEquals(now,ahead.series().toUnixMs());assertEquals(now,ahead.tools().toUnixMs());
+   assertEquals(3,ahead.series().points().stream().mapToLong(p->p.count()).sum());
+  }
+  assertEquals(400,assertThrows(Failure.class,()->analytics.overview(actor,io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,now+1,now+3_600_000,now)).status());
+  assertEquals(400,assertThrows(Failure.class,()->analytics.overview(actor,io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,now,from,now)).status());
+  assertEquals(400,assertThrows(Failure.class,()->analytics.overview(actor,io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,now-32L*86_400_000,now,now)).status());
+  assertEquals(400,assertThrows(Failure.class,()->analytics.overview(actor,io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,-1,now,now)).status());
+  assertEquals(403,assertThrows(Failure.class,()->analytics.overview(new DirectoryService.Actor(tenant,"b".repeat(64),false,false,"viewer"),io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,from,now,now)).status());
+  packagePermissions(store,3,"user.read");
+  assertEquals(403,assertThrows(Failure.class,()->analytics.overview(actor,io.ololabs.toolgate.contracts.v2.InsightsMode.BASIC,from,now,now)).status());
  }
  @Test void resourcePermissionsAreIndependentAndCapabilityResultsUseTheSameVocabulary(){
   var store=setup("user.read");var access=new ManagementAccess(codec);

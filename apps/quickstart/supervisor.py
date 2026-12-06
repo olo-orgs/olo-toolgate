@@ -38,6 +38,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import audit_chain
 from enterprise_bootstrap import Refused, execution_binding, prepare, workload_context
 
 DATA = Path('/data')
@@ -48,8 +49,20 @@ TRUST_FILES = {'device-ca.crt': 'device-ca.crt', 'device-ca.key': 'device-ca.pem
 TENANT = None  # Set from protected, persisted UUID state before composition starts.
 ISSUER = 'https://quickstart.local'
 GROUPS = ()  # Human portal permissions derive only from the reviewed Team/Role graph.
+# Control resources whose administration requires direct TLS ("Direct TLS required"); the supervisor forwards them to
+# :8443 instead of the plain management listener. tests/quickstart/test_direct_tls.py derives this from Control.
+DIRECT_TLS_PREFIXES = ('/api/control/v1/endpoint/', '/api/control/v1/builder/', '/api/control/v1/fleet/',
+                       '/api/control/v1/triggers/')
+
+
+def direct_tls(path):
+    return path in ("/api/control/v1/triggers:action", "/api/control/v1/workflow-dispatches:admit") or path.startswith(DIRECT_TLS_PREFIXES)
+
+
 # Standard installation logins; initialize-file users and claimed pool accounts are added by local_users().
-BASE_USERS = ('admin', 'reviewer-1', 'reviewer-2', 'test-readonly', 'test-readwrite', 'test-admin')
+ADMIN_ONLY = os.environ.get('TOOLGATE_QUICKSTART_ADMIN_ONLY','false')
+if ADMIN_ONLY not in ('true','false'):raise ValueError('Invalid admin-only initialization mode')
+BASE_USERS = ('admin',) if ADMIN_ONLY=='true' else ('admin', 'reviewer-1', 'reviewer-2', 'test-readonly', 'test-readwrite', 'test-admin')
 CLAIM_PATH = '/api/quickstart/v1/demo-accounts/claim'
 CREDENTIALS_LOCK = threading.RLock()
 CLAIM_LOCK = threading.Lock()
@@ -161,7 +174,7 @@ def atomic(path, value):
     if path.is_symlink(): raise ValueError('Unsafe state path')
     temp = path.with_name(path.name + '.' + secrets.token_hex(8))
     try:
-        with temp.open('xb') as output:
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as output:
             output.write(value if isinstance(value, bytes) else value.encode())
             output.flush(); os.fsync(output.fileno())
         temp.replace(path)
@@ -191,15 +204,19 @@ def identity_audit(operation, generation, request_id, user='admin'):
     path=DATA/'state/control.sqlite'
     if database_mode() == 'sqlite' and (not path.is_file() or path.is_symlink()): raise ValueError('Identity audit unavailable')
     with Database() as db:
-        db.execute('INSERT INTO control_audit(tenant_id,actor_id,operation,target,revision,request_id,request_digest) VALUES(?,?,?,?,?,?,?)',
-                   (TENANT,hashlib.sha256((ISSUER+'\n'+user).encode()).hexdigest(),operation,'local-identity:'+user,generation,request_id,
-                    hashlib.sha256((operation+'\n'+str(generation)).encode()).hexdigest()))
+        # ADR 061: one serialized, chained append to Control's per-tenant audit chain.
+        db.execute('BEGIN IMMEDIATE')
+        # The operation, target and revision are bound separately by the row digest.
+        # This request digest fingerprints only the random audit correlation ID.
+        request_digest = hashlib.sha256(b'toolgate/local-identity-audit/v1\n' + request_id.encode('ascii')).hexdigest()
+        audit_chain.append(db,TENANT,hashlib.sha256((ISSUER+'\n'+user).encode()).hexdigest(),
+                           operation,'local-identity:'+user,generation,request_id,request_digest,postgres=db.pg)
         db.commit()
 
 
 class LocalIdentity:
     """One composition-owned password writer; durable verifier/generation stay in custody."""
-    def __init__(self): self.lock=threading.Lock()
+    def __init__(self, revoke_sessions=None): self.lock=threading.Lock(); self.revoke_sessions=revoke_sessions
     def authenticate(self, value, replacement=None, user='admin'):
         with self.lock:
             record = strict(identity_path(user).read_bytes())
@@ -210,9 +227,11 @@ class LocalIdentity:
             if replacement is not None:
                 if shown_on_login(user): raise Forbidden()
                 if not password_valid(replacement) or replacement == value: raise ValueError('A different strong password is required')
-                record = password_record(replacement, True, record['generation']+1)
+                old_generation=record['generation']
+                record = password_record(replacement, True, old_generation+1)
                 request_id=secrets.token_hex(16)
                 identity_audit('PASSWORD_CHANGE_REQUESTED',record['generation'],request_id,user)
+                if self.revoke_sessions is not None: self.revoke_sessions(user,old_generation)
                 atomic(identity_path(user), json.dumps(record))
                 (DATA/('bootstrap-password' if user=='admin' else 'bootstrap-password-'+user)).unlink(missing_ok=True)
                 identity_audit('PASSWORD_CHANGED',record['generation'],request_id,user)
@@ -220,7 +239,9 @@ class LocalIdentity:
 
 
 # The Tool Host's device id: Control places server-tool calls on it, and the Gateway dispatches them there.
-TOOL_HOST='tool-host-local'
+TOOL_HOST=os.environ.get('TOOLGATE_TOOL_HOST_ID', 'tool-host-local')
+if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', TOOL_HOST):
+    raise ValueError('TOOLGATE_TOOL_HOST_ID must be one explicit host identifier')
 # A second Tool Host the Gateway has no route to, like one on a laptop: it fetches its calls from Control. A deployment
 # that names it runs there, so moving a tool between machines is a redeploy.
 REMOTE_TOOL_HOST='tool-host-remote'
@@ -237,11 +258,36 @@ def key(name):
     return serialization.load_pem_private_key(path.read_bytes(), password=None)
 
 
-def jwt(groups, subject='admin', generation=None, directory_bound=True):
+def runtime_credential_ttl():
+    value=os.environ.get('TOOLGATE_RUNTIME_CREDENTIAL_TTL_SECONDS','604800')
+    if not value.isascii() or not value.isdecimal() or not 1<=int(value)<=2592000:
+        raise ValueError('Runtime credential lifetime must be 1..2592000 seconds')
+    return int(value)
+
+
+def runtime_credential_settings():
+    ttl=runtime_credential_ttl()
+    return dict(TOOLGATE_RUNTIME_CREDENTIAL_TTL_SECONDS=str(ttl),
+        MP_JWT_VERIFY_TOKEN_AGE=str(max(900,ttl)),SMALLRYE_JWT_TIME_TO_LIVE=str(max(900,ttl)))
+
+
+def runtime_credential():
+    ttl=runtime_credential_ttl()
+    token=jwt(['toolgate-workflow-runtime'],'langgraph-service',directory_bound=False,lifetime_seconds=ttl)
+    # Derive expiry from the signed token, not a second clock read.
+    claims=strict(base64.urlsafe_b64decode(token.split('.')[1]+'='*(-len(token.split('.')[1])%4)))
+    return dict(accessToken=token,tenantId=TENANT,expiresAtUnixMs=claims['exp']*1000)
+
+
+def jwt(groups, subject='admin', generation=None, directory_bound=True, lifetime_seconds=900):
     global TENANT
     if TENANT is None: TENANT=tenant_identity()
     now = int(time.time())
-    claims = {'iss': ISSUER, 'aud': 'toolgate-control', 'sub': subject, 'user_id': subject, 'tenant_id': TENANT, 'groups': groups, 'iat': now, 'exp': now+900}
+    if type(lifetime_seconds) is not int or not 1<=lifetime_seconds<=2592000:
+        raise ValueError('Invalid credential lifetime')
+    if lifetime_seconds!=900 and (groups!=['toolgate-workflow-runtime'] or directory_bound or subject!='langgraph-service'):
+        raise ValueError('Only runtime service credentials may use an installation lifetime')
+    claims = {'iss': ISSUER, 'aud': 'toolgate-control', 'sub': subject, 'user_id': subject, 'tenant_id': TENANT, 'groups': groups, 'iat': now, 'exp': now+lifetime_seconds}
     if not directory_bound: claims.pop('user_id')
     elif subject in local_users():
         with Database() as db:
@@ -269,6 +315,39 @@ def session(header):
         if claims['iss'] != ISSUER or claims['aud'] != 'toolgate-control' or claims['tenant_id'] != TENANT or not claims['iat'] <= now < claims['exp'] <= claims['iat']+900 or claims.get('password_generation') != record['generation']: raise ValueError()
         return claims
     except Exception: raise PermissionError() from None
+
+
+def application_login_tenant(headers):
+    """External password login selects exactly the configured tenant before any identity work."""
+    values = headers.get_all('Toolgate-Tenant-ID', [])
+    if len(values) != 1:
+        raise ValueError('Exactly one tenant ID is required')
+    try:
+        selected = str(uuid.UUID(values[0]))
+    except (ValueError, AttributeError):
+        raise ValueError('Invalid tenant ID') from None
+    if selected != values[0]:
+        raise ValueError('Canonical tenant ID required')
+    if selected != TENANT:
+        raise Forbidden()
+
+
+def application_login_user(user):
+    """A local verifier cannot create or enable a directory user or identity binding."""
+    if not isinstance(user, str) or user not in local_users():
+        hashlib.pbkdf2_hmac('sha256', b'', bytes(16), 600000)
+        raise PermissionError()
+    with Database() as db:
+        rows = db.execute('SELECT kind,CAST(document AS TEXT) FROM control_records WHERE tenant_id=? AND '
+                          '((kind=? AND record_id=?) OR (kind=? AND record_id=?))',
+                          (TENANT, 'USER', user, 'IDENTITY_BINDING', 'installed-'+user)).fetchall()
+    records = {kind: strict(document) for kind, document in rows}
+    account, identity = records.get('USER', {}), records.get('IDENTITY_BINDING', {})
+    if (account.get('id') != user or account.get('enabled') is not True
+            or identity.get('enabled') is not True or identity.get('userId') != user
+            or identity.get('issuer') != ISSUER or identity.get('subject') != user):
+        hashlib.pbkdf2_hmac('sha256', b'', bytes(16), 600000)
+        raise PermissionError()
 
 
 def certificates():
@@ -377,6 +456,24 @@ def dependencies_ready():
         return False
 
 
+# Control resources that accept a management session only over direct TLS (their actor() calls tls()).
+DIRECT_TLS_PREFIXES = ('/api/control/v1/endpoint/', '/api/control/v1/builder/', '/api/control/v1/fleet/', '/api/control/v1/triggers/')
+
+
+def direct_tls(path):
+    return path in ("/api/control/v1/triggers:action", "/api/control/v1/workflow-dispatches:admit") or path.startswith(DIRECT_TLS_PREFIXES)
+
+
+def origin_target(value):
+    """Only origin-form targets may reach the fixed loopback upstream."""
+    if not isinstance(value, str) or not value.startswith('/') or value.startswith('//') or any(ord(c)<32 or ord(c)==127 for c in value) or '\\' in value:
+        raise ValueError('Invalid local request target')
+    target = urllib.parse.urlsplit(value)
+    if target.scheme or target.netloc or target.fragment:
+        raise ValueError('Invalid local request target')
+    return urllib.parse.urlunsplit(('', '', target.path, target.query, ''))
+
+
 def call(path, token=None, body=None, port=8082, secure=False, method=None, extra_headers=None):
     client = http.client.HTTPSConnection('127.0.0.1', port, timeout=10, context=ssl.create_default_context(cafile=str(DATA/'keys/device-ca.crt'))) if secure else http.client.HTTPConnection('127.0.0.1', port, timeout=10)
     headers = {'Content-Type': 'application/json', 'X-Request-ID': secrets.token_hex(16)}
@@ -384,7 +481,7 @@ def call(path, token=None, body=None, port=8082, secure=False, method=None, extr
     if body is not None: headers['Idempotency-Key'] = secrets.token_hex(16)
     if extra_headers: headers.update(extra_headers)
     try:
-        client.request(method or ('POST' if body is not None else 'GET'), path, json.dumps(body).encode() if body is not None else None, headers)
+        client.request(method or ('POST' if body is not None else 'GET'), origin_target(path), json.dumps(body).encode() if body is not None else None, headers)
         response = client.getresponse(); raw = response.read(2*1024*1024+1)
         if len(raw)>2*1024*1024: raise ValueError()
         return response.status, raw, dict(response.getheaders())
@@ -497,6 +594,11 @@ def control(path, token, body=None):
     return strict(raw) if raw else {}
 
 
+def revoke_login_sessions(user, generation):
+    status, _, _ = call('/api/control/v1/application-session/revoke', jwt(GROUPS,user,generation=generation), {})
+    if status != 204: raise RuntimeError('Control refused session revocation')
+
+
 def rotate(binding_id, token, actor, execution=None):
     """Control stores the new token's hash and epoch and enables the binding; the Gateway context follows it."""
     digest = hashlib.sha256(token.encode()).hexdigest()
@@ -546,7 +648,8 @@ def claim_account(requester, signal_gateway):
 
 
 def reauthorize(binding_id, actor, signal_gateway):
-    """An authorized administrator issues a fresh token for one workload binding; it is returned once and never stored."""
+    """An authorized administrator issues a fresh token for one workload binding; it is returned once and stored
+    only for the agent the login page shows (login_hint_agent)."""
     status, raw, _ = call('/api/control/v1/admin-session', actor)
     if status != 200 or 'workload_binding.rotate_credential' not in strict(raw).get('permissions', []): raise Forbidden()
     stored = workload_credentials().get(binding_id)
@@ -559,14 +662,30 @@ def reauthorize(binding_id, actor, signal_gateway):
     token = secrets.token_urlsafe(48)
     rotate(binding_id, token, actor, execution)
     install(signal_gateway)
+    # The login page must never show a token the Gateway no longer accepts.
+    path, hinted = DATA/'credentials.json', login_hint_agent()
+    if hinted and path.exists():
+        saved = strict(path.read_bytes())
+        matches = [agent for agent in saved.get('agents', []) if agent['workloadBindingId'] == binding_id and agent['agentId'] == hinted]
+        for agent in matches: agent['token'] = token
+        if matches: private(path, saved)
     return token
 
 
+def login_hint_agent():
+    """The agent whose token the login page shows with the shared demo logins, or None for none."""
+    return os.environ.get('TOOLGATE_LOGIN_HINT_AGENT', '').strip() or None
+
+
 def login_hints():
-    """Shared demo logins only (showOnLogin); administrator and reviewer passwords are never listed."""
+    """Shared demo logins only (showOnLogin), each with the shared agent token when TOOLGATE_LOGIN_HINT_AGENT names one;
+    administrator and reviewer passwords are never listed."""
     path = DATA/'credentials.json'
-    users = strict(path.read_bytes())['users'] if path.exists() else []
-    return {'accounts': [dict(username=user['username'], password=user['password']) for user in users if user['showOnLogin']],
+    saved = strict(path.read_bytes()) if path.exists() else {}
+    hinted = login_hint_agent()
+    token = next((agent.get('token') for agent in saved.get('agents', []) if hinted and agent['agentId'] == hinted), None)
+    return {'accounts': [dict(username=user['username'], password=user['password'], **({'agentToken': token} if token else {}))
+                         for user in saved.get('users', []) if user['showOnLogin']],
             'refreshAt': refresh_at()}
 
 
@@ -606,14 +725,21 @@ def configure():
                         'connectionTimeoutMs':35000,'shutdownTimeoutMs':35000,'auditQueueCapacity':256},
               'control':{'tenantId':TENANT,'url':'http://127.0.0.1:8082','caCertificatePath':str(DATA/'keys/device-ca.crt'),'tokenPath':'/data/run/machine-token',
                          'developmentLoopbackHttp':True},
-              'toolHosts':[{'hostId':TOOL_HOST,'url':'http://127.0.0.1:8095'}]}
+              'toolHosts':[{'hostId':TOOL_HOST,'url':'http://127.0.0.1:8095','developmentLoopbackHttp':True}]}
     atomic(DATA/'run/gateway.json',json.dumps(config))
     # The Tool Host enrolls as a device like any client; an administrator approves it before it runs packages.
-    atomic(DATA/'run/tool-host.json',json.dumps(dict(hostId=TOOL_HOST,listen='127.0.0.1:8095',
+    sandbox = external_tool_host_sandbox()
+    host_config = dict(hostId=TOOL_HOST,listen='127.0.0.1:8095',developmentDispatchHttp=True,
            permitKeys=[dict(kid='effect-local',publicKeyPath=str(DATA/'keys/permit-public.pem'))],permitIssuer='control',
            storeDir=str(DATA/'tool-host/store'),workDir=str(DATA/'tool-host/work'),
-           control=dict(tenantId=TENANT,url=tool_host_control_url(DATA/'state/tool-host'),caCertificatePath=str(DATA/'keys/device-ca.crt')),
-           enrollment=dict(identityDir=str(DATA/'state/tool-host')),runtimes=dict(javaPath='java'))))
+           control=dict(tenantId=TENANT,url=(os.environ.get('TOOLGATE_CONTROL_ENDPOINT_CONTROL_URL','https://localhost:8443').rstrip('/')
+                       if sandbox else tool_host_control_url(DATA/'state/tool-host')),caCertificatePath=str(DATA/'keys/device-ca.crt')),
+           enrollment=dict(identityDir=str(DATA/'state/tool-host')),runtimes=dict(javaPath='java'))
+    if sandbox:
+        host_config['sandbox'] = sandbox
+        host_config['enrollment']['poolId'] = os.environ.get('TOOLGATE_TOOL_HOST_POOL_ID','default-devices')
+        export_tool_host_bootstrap(host_config)
+    atomic(DATA/'run/tool-host.json',json.dumps(host_config))
     atomic(DATA/'run/tool-host-remote.json',json.dumps(dict(hostId=REMOTE_TOOL_HOST,listen='127.0.0.1:8096',
            permitKeys=[dict(kid='effect-local',publicKeyPath=str(DATA/'keys/permit-public.pem'))],permitIssuer='control',
            storeDir=str(DATA/'tool-host-remote/store'),workDir=str(DATA/'tool-host-remote/work'),
@@ -664,6 +790,8 @@ def configure():
             QUARKUS_DATASOURCE_ACTIVE='true', QUARKUS_DATASOURCE_HEALTH_ENABLED='true', QUARKUS_FLYWAY_MIGRATE_AT_START='true')
     # Initialize-file server settings seed Control; an explicit container value always wins.
     settings.update({name: value for name, value in installation()['environment'].items() if not env.get(name)})
+    if os.environ.get('TOOLGATE_QUICKSTART_WORKFLOW_STACK')=='true':
+        settings.update(runtime_credential_settings())
     env.update(settings)
     return env
 
@@ -684,6 +812,60 @@ def tool_host_control_url(identity_dir):
             state['serverUrl'] = url
             private(path, state)
     return url
+
+
+def external_tool_host_sandbox():
+    enabled = os.environ.get('TOOLGATE_QUICKSTART_EXTERNAL_TOOL_HOST', 'false')
+    if enabled not in ('true', 'false'):
+        raise ValueError('TOOLGATE_QUICKSTART_EXTERNAL_TOOL_HOST must be true or false')
+    if enabled == 'false': return None
+    values = {}
+    for field, name in (('pythonImage','TOOLGATE_TOOL_HOST_PYTHON_IMAGE'),
+                        ('jvmImage','TOOLGATE_TOOL_HOST_JVM_IMAGE'),
+                        ('brokerImage','TOOLGATE_TOOL_HOST_BROKER_IMAGE')):
+        value = os.environ.get(name, '')
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9./_:-]*@sha256:[a-f0-9]{64}', value) or '/' not in value.split('@')[0]:
+            raise ValueError(name+' requires a fully qualified immutable image reference')
+        values[field] = value
+    return dict(podmanPath='/usr/bin/podman', cgroupParent='/system.slice/olo-toolgate-tool-host.service',
+                ioDevice=os.environ.get('TOOLGATE_TOOL_HOST_IO_DEVICE', ''), ioBytesPerSecond=67108864,
+                scratchBytes=8388608, **values)
+
+
+def embedded_tool_hosts(environment):
+    if external_tool_host_sandbox() is not None:
+        return []
+    return [subprocess.Popen(['/usr/local/bin/olo-toolgate-tool-host'],
+             env=dict(environment, TOOLGATE_TOOL_HOST_CONFIG='/data/run/'+name))
+            for name in ('tool-host.json', 'tool-host-remote.json')]
+
+
+def export_tool_host_bootstrap(config):
+    """A public-only subpath mount; never export device, CA or signing private keys."""
+    folder = DATA/'tool-host-bootstrap'
+    if folder.is_symlink(): raise ValueError('Unsafe Tool Host bootstrap directory')
+    expected = {'tool-host.json','device-ca.crt'} | {f'permit-key-{index}.pem' for index in range(len(config['permitKeys']))}
+    if folder.exists() and any(path.name not in expected or path.is_symlink() or not path.is_file() for path in folder.iterdir()):
+        raise ValueError('Foreign Tool Host bootstrap content; preserved unchanged')
+    folder.mkdir(mode=0o755, exist_ok=True)
+    exported = json.loads(json.dumps(config))
+    for index, key in enumerate(exported['permitKeys']):
+        name = f'permit-key-{index}.pem'
+        public = serialization.load_pem_public_key(Path(key['publicKeyPath']).read_bytes())
+        atomic(folder/name, public.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        (folder/name).chmod(0o644)
+        key['publicKeyPath'] = '/etc/toolgate/'+name
+    certificates = x509.load_pem_x509_certificates(Path(exported['control']['caCertificatePath']).read_bytes())
+    if not certificates: raise ValueError('Tool Host bootstrap requires public CA certificates')
+    atomic(folder/'device-ca.crt', b''.join(cert.public_bytes(serialization.Encoding.PEM) for cert in certificates))
+    (folder/'device-ca.crt').chmod(0o644)
+    exported['control']['caCertificatePath'] = '/etc/toolgate/device-ca.crt'
+    exported['storeDir'] = '/var/lib/toolgate-tool-host/store'
+    exported['workDir'] = '/var/lib/toolgate-tool-host/work'
+    exported['enrollment']['identityDir'] = '/var/lib/toolgate-tool-host/identity'
+    atomic(folder/'tool-host.json', json.dumps(exported))
+    (folder/'tool-host.json').chmod(0o644)
+    folder.chmod(0o755)
 
 def fleet_keys():
     """Persistent disjoint package release and desired-state trust domains."""
@@ -748,7 +930,7 @@ class BoundedServer(http.server.ThreadingHTTPServer):
         super().__init__(address,handler)
         self.ready=ready
         self.capacity=threading.BoundedSemaphore(16)
-        self.identity=LocalIdentity()
+        self.identity=LocalIdentity(revoke_login_sessions)
         self.login_lock=threading.Lock()
         self.login_times=[]
         self.signal_gateway=lambda: None  # main() sends SIGHUP to the running Gateway.
@@ -844,23 +1026,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.reply(401, {'code':'UNAUTHORIZED'}, headers={'Set-Cookie': self.session_cookie()[1]})
             if path=='/api/quickstart/v1/logout' and self.command=='POST':
                 return self.reply(200, {}, headers={'Set-Cookie': self.session_cookie()[1]})
-            if path=='/api/quickstart/v1/login' and self.command=='POST':
+            external_login = path == '/api/public/v1/auth/login'
+            if (path=='/api/quickstart/v1/login' or external_login) and self.command=='POST':
+                if external_login:
+                    application_login_tenant(self.headers)
                 with self.server.login_lock:
                     now = time.monotonic(); self.server.login_times[:] = [t for t in self.server.login_times if now-t<60]
                     if len(self.server.login_times)>=10: return self.reply(429, {'code':'RATE_LIMITED'})
                     self.server.login_times.append(now)
                 data = strict(raw)
                 if not isinstance(data, dict) or set(data)-{'username','password','newPassword'}: raise ValueError()
+                if external_login:
+                    if (set(data) != {'username', 'password'} or not isinstance(data['username'], str)
+                            or not 1<=len(data['username'])<=128 or not isinstance(data['password'], str)
+                            or not 1<=len(data['password'])<=128): raise ValueError()
+                    application_login_user(data['username'])
                 user=data.get('username','admin')
                 if user not in local_users(): raise PermissionError()
-                if password_disabled() and user=='admin':
+                if not external_login and password_disabled() and user=='admin':
                     record = strict((DATA/'identity.json').read_bytes())
                     token = jwt(GROUPS, 'admin', generation=record['generation'])
                 else:
                     token = self.server.identity.authenticate(data.get('password'), data.get('newPassword'),user)
+                if external_login:
+                    return self.reply(200, {'accessToken': token, 'tokenType': 'Bearer', 'expiresIn': 900})
                 return self.reply(200, {'accessToken': token}, headers={'Set-Cookie': self.session_cookie(token)[1]})
             protected = path.startswith(('/api/control/', '/api/quickstart/'))
             if protected: session(self.headers.get('Authorization',''))
+            if path=='/api/quickstart/v1/runtime-credential' and self.command=='POST':
+                if not os.environ.get('TOOLGATE_QUICKSTART_WORKFLOW_STACK')=='true' or strict(raw)!={}:raise PermissionError()
+                token_=self.headers['Authorization'][7:]
+                authority=control('/api/control/v1/admin-session',token_)
+                if authority.get('role')!='SUPER_ADMIN':raise PermissionError()
+                return self.reply(200,runtime_credential())
             workload = re.fullmatch(r'/api/quickstart/v1/workloads/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/reauthorize', path)
             if workload and self.command=='POST':
                 return self.reply(200, {'token': reauthorize(workload.group(1), self.headers['Authorization'][7:], self.server.signal_gateway)})
@@ -883,14 +1081,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if mcp_http or path.startswith(('/console/', '/api/control/v1/', '/api/public/v1/clients', '/api/public/v1/installers')) or path in ('/','/console'):
                 # Direct TLS adapter is used for enrollment administration; device peers use :8443 itself.
                 # A Marketplace import fetches and verifies the package in Control (60 s per request), so it waits longer.
-                secure = path.startswith(('/api/control/v1/endpoint/', '/api/control/v1/builder/', '/api/control/v1/fleet/'))
+                secure = direct_tls(path)
                 client = http.client.HTTPSConnection('127.0.0.1',8443,context=ssl.create_default_context(cafile=str(DATA/'keys/device-ca.crt')),timeout=10) if secure else http.client.HTTPConnection('127.0.0.1',8081 if mcp_http else 8082,timeout=35 if mcp_http else 75 if path=='/api/control/v1/marketplace/imports' else 10)
                 forwarded = {'authorization','content-type','idempotency-key','if-match','x-request-id','traceparent','toolgate-tenant-id'}
+                event_stream = self.command=='GET' and re.fullmatch(r'/api/control/v1/application-events/(WORKFLOW|TRIGGER)/[A-Za-z0-9._:-]{1,128}/stream', path)
+                if event_stream: forwarded.update(('accept','last-event-id'))
                 if mcp_http: forwarded.update(('accept','mcp-protocol-version','mcp-method','mcp-name'))
                 headers = {k:v for k,v in self.headers.items() if k.lower() in forwarded}
                 try:
-                    client.request(self.command, self.path, raw or None, headers)
-                    response = client.getresponse(); limit = 131072 if mcp_http else 64*1024*1024
+                    client.request(self.command, origin_target(self.path), raw or None, headers)
+                    response = client.getresponse()
+                    if event_stream and response.status==200 and response.getheader('Content-Type','').split(';',1)[0]=='text/event-stream':
+                        self.send_response(200)
+                        self.send_header('Content-Type','text/event-stream')
+                        self.send_header('Cache-Control','no-store')
+                        self.send_header('X-Accel-Buffering','no')
+                        self.send_header('Connection','close')
+                        self.end_headers(); self.close_connection=True
+                        try:
+                            while self.server.ready.is_set():
+                                session(self.headers.get('Authorization',''))
+                                chunk=response.read1(16384)
+                                if not chunk: break
+                                session(self.headers.get('Authorization',''))
+                                self.wfile.write(chunk); self.wfile.flush()
+                        except (OSError, http.client.HTTPException, PermissionError):
+                            pass
+                        return
+                    limit = 131072 if mcp_http else 64*1024*1024
                     body = response.read(limit+1)
                     if len(body)>limit: raise ValueError()
                     if path=='/api/control/v1/endpoint/devices' and self.command=='GET' and response.status==200:
@@ -910,6 +1128,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_GET = dispatch
     do_POST = dispatch
     do_PUT = dispatch
+    do_PATCH = dispatch
     do_DELETE = dispatch
 
 
@@ -996,10 +1215,7 @@ def main():
             child_env = {name:value for name,value in os.environ.items() if not name.startswith(('QUARKUS_DATASOURCE_', 'QUARKUS_FLYWAY_', 'TOOLGATE_REDIS_', 'TOOLGATE_CONTROL_PLATFORM_', 'TOOLGATE_CONTROL_VAULT_', 'TOOLGATE_CONTROL_IDENTITY_'))}
             gateway_env = dict(child_env, TOOLGATE_GATEWAY_CONFIG='/data/run/gateway.json',TOOLGATE_GATEWAY_CREDENTIALS='/data/run/credentials.json')
             children.append(subprocess.Popen(['/usr/local/bin/olo-toolgate-gateway'],env=gateway_env))
-            host_env = dict(child_env, TOOLGATE_TOOL_HOST_CONFIG='/data/run/tool-host.json')
-            children.append(subprocess.Popen(['/usr/local/bin/olo-toolgate-tool-host'],env=host_env))
-            remote_env = dict(child_env, TOOLGATE_TOOL_HOST_CONFIG='/data/run/tool-host-remote.json')
-            children.append(subprocess.Popen(['/usr/local/bin/olo-toolgate-tool-host'],env=remote_env))
+            children.extend(embedded_tool_hosts(child_env))
             server = BoundedServer(('0.0.0.0',8080),Handler,ready_state)
             server.signal_gateway = lambda: children[1].send_signal(signal.SIGHUP)
             threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -1022,12 +1238,18 @@ def main():
                     boot=now
         finally:
             ready_state.clear()
+            shutdown_deadline=time.monotonic()+3
+            # A failed composition is one managed PID namespace. Do not let a
+            # surviving child's graceful-shutdown window prolong orphaned work.
+            if not stop.is_set():
+                for child in children:
+                    if child.poll() is None: child.kill()
             if server: server.shutdown(); server.server_close()
             for bridge in bridges: bridge.shutdown();bridge.server_close()
             for child in reversed(children):
                 if child.poll() is None: child.terminate()
             for child in children:
-                try: child.wait(timeout=25)
+                try: child.wait(timeout=max(0,shutdown_deadline-time.monotonic()))
                 except subprocess.TimeoutExpired: child.kill(); child.wait()
 
 

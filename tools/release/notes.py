@@ -6,12 +6,32 @@ import html
 import json
 from pathlib import Path
 import re
+import sys
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 VERSION = re.compile(r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
+SERIES = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
 FILENAME = re.compile(r'([1-9][0-9]*)-[^/\\]+\.ya?ml')
 TYPES = ('breaking', 'added', 'changed', 'fixed', 'security', 'docs', 'internal')
+AI_IDENTITY = re.compile(r'(?i)(?:openai|codex|chatgpt|github[\s_-]*copilot|claude[\s_-]*(?:code|ai)|gemini[\s_-]*(?:cli|ai))')
+PEOPLE_FIELDS = {'contributor', 'contributors', 'owners', 'owner', 'reviewers', 'summaryAuthor'}
+
+
+def human_attribution(value, path):
+    """Reject assistant credit, while permitting product names in change descriptions."""
+    if isinstance(value, list):
+        for item in value:
+            human_attribution(item, path)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key in PEOPLE_FIELDS:
+                people = item if isinstance(item, list) else [item]
+                for person in people:
+                    if isinstance(person, dict) and any(AI_IDENTITY.search(str(person.get(field, ''))) for field in ('name', 'github')):
+                        raise ValueError(f'{path}: AI identities cannot receive contributor attribution')
+            human_attribution(item, path)
 
 
 def yaml_document(path):
@@ -40,32 +60,49 @@ def load(root, version=None):
     from jsonschema import Draft202012Validator
 
     changes = root/'.changes'
+    collection = None
     if version is None:
         # Controller tools may build historical branches predating fragments.
         if not changes.exists():
             return None, []
-        version = json.loads((changes/'config.json').read_text(encoding='utf-8'))['version']
-    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        manifest = root/'release.json'
+        if manifest.is_file():
+            info = json.loads(manifest.read_text(encoding='utf-8'))
+            version = 'v'+info['version']
+            if info.get('channel') == 'Development' or (info.get('sourceBranch') and not info['sourceBranch'].startswith('release/')):
+                collection = json.loads((changes/'config.json').read_text(encoding='utf-8'))['version']
+        else:
+            version = json.loads((changes/'config.json').read_text(encoding='utf-8'))['version']
+    if not isinstance(version, str) or not (version == 'main' or VERSION.fullmatch(version) or SERIES.fullmatch(version)):
         raise ValueError('Invalid release-note version')
-    folder = changes/version
-    if changes.is_symlink() or folder.is_symlink() or not folder.is_dir():
-        raise ValueError('Release-note collection must be a regular directory: '+str(folder))
+    if collection is not None and (not isinstance(collection, str) or not (collection == 'main' or VERSION.fullmatch(collection) or SERIES.fullmatch(collection))):
+        raise ValueError('Invalid contributor collection')
+    series = collection or ('main' if version == 'main' else '.'.join(version.split('.')[:2]))
+    folders = [changes/series]
+    if version != series and series != 'main':
+        folders.append(changes/version)
+    folders = [folder for folder in folders if folder.exists() or folder.is_symlink()]
+    if not folders or changes.is_symlink() or any(folder.is_symlink() or not folder.is_dir() for folder in folders):
+        raise ValueError('Release-note collection must be a regular directory: '+str(changes/version))
     # Schema belongs to the controller, never to the selected historical source.
     validator = Draft202012Validator(json.loads((ROOT/'.changes/fragment.schema.json').read_text(encoding='utf-8')))
     fragments = []
-    paths = list(folder.iterdir())
+    paths = [path for folder in folders for path in folder.iterdir()]
     for path in paths:
         if path.is_symlink() or not path.is_file() or not FILENAME.fullmatch(path.name):
             raise ValueError('Expected <number>-<contributor>.yaml: '+str(path))
-    paths.sort(key=lambda p: (int(FILENAME.fullmatch(p.name)[1]), p.name))
+    paths.sort(key=lambda p: (int(FILENAME.fullmatch(p.name)[1]), p.name, p.parent.name))
     for path in paths:
         document = yaml_document(path)
         errors = sorted(validator.iter_errors(document), key=lambda e: str(list(e.path)))
         if errors:
             raise ValueError(f'{path}: {errors[0].message}')
+        if AI_IDENTITY.search(path.stem):
+            raise ValueError(f'{path}: AI identities cannot name contributor fragments')
+        human_attribution(document, path)
         fragments.append(dict(file=path.relative_to(root).as_posix(), **document))
     if not fragments:
-        raise ValueError('Release-note collection is empty: '+str(folder))
+        raise ValueError('Release-note collection is empty: '+str(changes/version))
     return version, fragments
 
 
@@ -98,7 +135,7 @@ def render(version, fragments):
             references = change.get('pullRequests', [])+([change['pr']] if 'pr' in change else [])
             prs = sorted({reference if isinstance(reference, int) else reference['number'] for reference in references})
             pr = ' ('+', '.join('#'+str(number) for number in prs)+')' if prs else ''
-            lines.append('- '+prefix+text(change['summary'])+' — '+author+pr)
+            lines.append('- '+prefix+text(change['summary'])+' â€” '+author+pr)
             for field in ('impact', 'migration'):
                 if field in change:
                     lines.append('  - '+field.title()+': '+text(change[field]))
@@ -132,12 +169,23 @@ def render(version, fragments):
 def generate(root, output, version=None):
     version, fragments = load(root, version)
     output.mkdir(parents=True, exist_ok=True)
-    baseline = (root/'RELEASE-NOTES.md').read_text(encoding='utf-8')
+    if all((root/path).is_file() for path in ('VERSION', 'packages/contracts/VERSION', 'CHANGELOG.md')):
+        from tools.contracts.version import release_notes
+        baseline = release_notes(root)
+    else:
+        baseline = (root/'RELEASE-NOTES.md').read_text(encoding='utf-8')
     generated = render(version, fragments) if version else ''
     (output/'RELEASE-NOTES.generated.md').write_text(generated, encoding='utf-8', newline='\n')
     (output/'contributors.json').write_text(json.dumps(dict(schemaVersion=1, version=version, fragments=fragments),
         ensure_ascii=False, indent=2, sort_keys=True)+'\n', encoding='utf-8', newline='\n')
-    (output/'RELEASE-NOTES.md').write_text(baseline.rstrip()+'\n'+ ('\n'+generated if generated else ''),
+    page = baseline.rstrip()+'\n'+ ('\n'+generated if generated else '')
+    manifest = root/'release.json'
+    if manifest.is_file():
+        info = json.loads(manifest.read_text(encoding='utf-8'))
+        if info.get('sourceCommit') or info.get('commit'):
+            from tools.release.page import render as render_page
+            page = render_page(info, fragments)
+    (output/'RELEASE-NOTES.md').write_text(page,
         encoding='utf-8', newline='\n')
 
 

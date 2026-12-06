@@ -18,6 +18,7 @@ See [publication and adoption](policy-bundles.md).
 | `MP_JWT_VERIFY_AUDIENCES` | Dedicated administrative access-token audience |
 | `TOOLGATE_CONTROL_MAX_RECORDS` | Active records across all kinds per tenant, 1–512; default 512 |
 | `TOOLGATE_CONTROL_MAX_CONFIG_BYTES` | Serialized record bytes per tenant, 1024–1048576; default 1 MiB |
+| `TOOLGATE_CONTROL_RECOVERY_QUALIFIED_EXECUTORS` | Empty by default; explicitly qualified authenticated device/pool/OCI-image pins for bounded broker-only recovery; see [operation recovery](operation-recovery.md) |
 | `TOOLGATE_CONTROL_DEVELOPMENT_MODE` | Default false; explicit isolated local tests may use PostgreSQL without TLS |
 | `QUARKUS_HTTP_PORT`, `QUARKUS_MANAGEMENT_PORT` | Defaults 8082 and 9092 |
 | `TOOLGATE_CONTROL_TRACE_EXPORT_ENABLED` | Default false; enable sanitized outbound traces at runtime |
@@ -47,7 +48,9 @@ Raw URLs, paths, query strings, events, links, exception descriptions and trace-
 values are removed. SDK unit and real OTLP protobuf receiver tests verify this boundary.
 The image builds the `cdi` exporter; runtime export remains disabled unless explicitly
 enabled. Exporter selection is a build-time setting in
-[Quarkus 3.40](https://quarkus.io/version/3.40/guides/opentelemetry/).
+[Quarkus OpenTelemetry](https://quarkus.io/guides/opentelemetry/).
+The platform BOM supplies the aligned API/SDK/exporter set; verify alignment with
+`:control-plane:verifyOpenTelemetryAlignment` when changing the Quarkus version.
 
 Requests are limited to 2 MiB, headers to 16 KiB, data nesting to 32, and pages to
 100 entries. Each replica has a 16-connection pool with a 3-second acquisition
@@ -64,13 +67,33 @@ grants only. Production migrators do not need `CREATEDB`; the isolated test help
 uses it to create fresh databases for clean-install/upgrade proofs. Supply credentials
 via a secret manager/Kubernetes Secret, never the chart values or repository.
 
-Use [deployment and upgrades](upgrades.md) for HA, migration and recovery. For a 503,
+Use [deployment and upgrades](../architecture/compatibility.md) for HA, migration and recovery. For a 503,
 check database connectivity/TLS, NetworkPolicy DB/DNS peers, pool pressure and
 readiness. For a 401, check issuer/audience/key, token claims and clock synchronization.
 For a 409, refresh revisions and validate references, retired IDs and tenant quotas.
 Do not bypass these checks to make a deployment ready.
 
 See [current ASK approval behavior](approvals.md) and the [security model](../security/enterprise-access-control.md) before configuring reviewer authority.
+
+## Signed audit anchors
+
+Each tenant's Control audit rows form a hash chain ([Control Plane configuration and operations](configuration.md)).
+To sign and externally anchor chain heads ([Control Plane configuration and operations](configuration.md)), set
+`toolgate.control.audit-anchor.enabled=true` with:
+
+| Setting | Value |
+|---|---|
+| `toolgate.control.audit-anchor.private-key-path` | Protected PKCS#8 RSA 3072/4096-bit key used only for anchors. |
+| `toolgate.control.audit-anchor.key-id` | Its id; it must be the single `ACTIVE` key of the keyring. |
+| `toolgate.control.audit-anchor.keyring-path` | Pinned `AUDIT_ANCHOR` public keyring with key states and validity windows. |
+| `toolgate.control.audit-anchor.sink-directory` | Existing append-only directory on a separately administered mount. |
+| `toolgate.control.audit-anchor.interval-seconds` | Anchoring period, 10–86400 (default 300). |
+
+Startup fails closed when anchoring is enabled and the key is missing, weak, not the pinned active
+key, or shares a modulus with any other Control custody domain. Rotate by publishing a keyring that
+marks the old key `RETIRED` with `retiredAtUnixMs` and adds the new `ACTIVE` key, then switch the
+private key and id. Mark a compromised key `REVOKED`. Keep every keyring version with the anchors.
+Helm chart wiring for these settings is not yet provided.
 
 ## Optional shared cache
 
@@ -81,8 +104,7 @@ caching and always checks the database before reusing entries.
 
 ## Client check-in
 
-Source: [Platform requirements §17.1 and §17.2](../contracts/platform-requirements.md). Phase A ships with
-milestone M1; Phase B below is still a specification.
+Source: [Platform requirements §17.1 and §17.2](../contracts/platform-requirements.md). The current environment-owned settings are below.
 
 Control returns the next check-in interval as `nextIntervalMs` in every check-in reply;
 there is no other unit or negotiation. The endpoint client and Tool Host accept any
@@ -105,9 +127,9 @@ must never be rescheduled to another device because of a socket drop; they go to
 `OUTCOME_UNKNOWN` at lease expiry. Only queued, not-yet-leased jobs may move, and only
 if the binding allows it.
 
-### Phase A variables (no client change)
+### Check-in configuration
 
-Phase A makes the interval configurable and works with clients already deployed.
+Set these values consistently for the matching current client and Control release.
 
 | Environment variable | Meaning | Quickstart | Enterprise default |
 |---|---|---|---|
@@ -115,7 +137,7 @@ Phase A makes the interval configurable and works with clients already deployed.
 | `TOOLGATE_CONTROL_CLIENT_CHECKIN_JITTER_PCT` | Random spread added to each interval, in percent | 0 | 20 |
 | `TOOLGATE_CONTROL_CLIENT_OFFLINE_AFTER_MS` | Time without a check-in before a device counts as offline | 120000 | max(120000, 6 × check-in) |
 
-In Phase A an idle device only learns of a job at its next check-in, so the check-in
+An idle device learns of a job at its next check-in, so the check-in
 value is the job pickup latency.
 
 Each reply picks an interval at random within check-in ± jitter. A check-in that
@@ -140,17 +162,5 @@ configuration import. `GET /api/control/v1/settings` returns them as `clientChec
 with `source` (`DEFAULT` or `ENVIRONMENT`), and the console shows them read-only under
 Configuration > Device (see [Configuration menu](configuration-menu.md)).
 
-### Phase B variables (future, needs a client release)
-
-Phase B is not part of M1. It makes a persistent WebSocket the steady state, with
-server push for jobs, permission changes and kill entries. Older clients keep Phase A
-behavior. Planned variables:
-
-- `TOOLGATE_CONTROL_CLIENT_SOCKET_MODE` (`persistent`)
-- `TOOLGATE_CONTROL_CLIENT_HEARTBEAT_MS` (enterprise 30000)
-- `TOOLGATE_CONTROL_CLIENT_FALLBACK_POLL_MS` (used only while the socket is down)
-- `TOOLGATE_CONTROL_CLIENT_JOB_PICKUP_TIMEOUT_MS`
-- `TOOLGATE_CONTROL_CLIENT_SOCKET_GRACE_MS`
-
-For scale: idle load at 10,000 devices is about 20,000 requests/s at 500 ms polling,
-5,000 at 2 s (Phase A), and about 333/s of heartbeats at 30 s (Phase B).
+Persistent socket notification and additional heartbeat/fallback controls are
+[unfinished device work](../plans/device-notifications.md), not current settings.

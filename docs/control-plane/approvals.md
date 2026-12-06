@@ -15,7 +15,7 @@ it does not sign permits or authorize from a policy snapshot.
 3. Review authority comes from current enabled directory membership, Management
    Roles and the policy's reviewer Teams. Scoped reviewers cannot approve their
    own operation. Super Admin has the explicit audited
-   [self-review exception](../adr/022-super-administrator-review-exception.md).
+   [self-review exception](../security/user-roles.md).
 4. Approval does not freeze permission. Control rechecks authority before permit
    reservation, online single-use consumption, protected effects and result access.
 5. The executor verifies the exact permit binding and current execution gates.
@@ -25,6 +25,15 @@ it does not sign permits or authorize from a policy snapshot.
 Permits last at most ten seconds with zero grace. Device connection approval is
 separate: an approved device still needs enabled identities, complete grants and
 the exact operation approval. Unlimited connection approval never extends a permit.
+
+An operation review also updates the original invocation in the same transaction:
+denial ends a pending invocation as `FAILED`; revocation before dispatch ends it as
+`CANCELLED`. Revocation after dispatch may have begun records `OUTCOME_UNKNOWN`,
+because stopping authorization cannot prove an external effect did not happen.
+The approval record retains the actual `DENIED` or `REVOKED` review reason. An exact
+retry returns this original terminal invocation rather than a fresh approval wait.
+Even a tool declaring downstream idempotency cannot automatically resend an unknown
+invocation whose approval was revoked, expired or invalidated by an authority change.
 
 ## Diagnose an approval failure
 

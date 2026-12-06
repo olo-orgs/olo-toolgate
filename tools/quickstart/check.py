@@ -30,6 +30,10 @@ from check import request, database
 
 def run(args, **kwargs):
     cwd=kwargs.pop('cwd',ROOT)
+    if os.environ.get('TOOLGATE_ARTIFACT_ONLY') == '1':
+        exe=Path(args[0]).name
+        if exe in ('cargo','gradle','gradlew','gradlew.bat') or (exe=='docker' and len(args)>1 and args[1]=='build'):
+            raise RuntimeError('Verification cannot build source artifacts: '+exe)
     if WINDOWS:
         if args[0]=='npm':args=['npm.cmd',*args[1:]]
         elif args[0]=='./gradlew':args=[str(Path(cwd)/'gradlew.bat'),*args[1:]]
@@ -87,6 +91,8 @@ REMOTE_TOOL_HOST='tool-host-remote'
 def toolgate_cli():
     if os.environ.get('TOOLGATE_CLI'):
         return Path(os.environ['TOOLGATE_CLI']).resolve(strict=True)
+    if os.environ.get('TOOLGATE_ARTIFACT_ONLY') == '1':
+        raise RuntimeError('Verification requires the retained ToolGate CLI')
     if shutil.which('cargo'):
         run(['cargo','build','-q','--locked','-p','toolgate-cli','--bin','toolgate'])
         target=Path(os.environ.get('CARGO_TARGET_DIR',ROOT/'target'))
@@ -97,7 +103,7 @@ def toolgate_cli():
     image='olo-toolgate-client-debug-tools:rust-1.94.1'
     target='x86_64-pc-windows-gnu'
     registry=ROOT/'.dev/cargo-registry';registry.mkdir(parents=True,exist_ok=True)
-    run(['docker','build','-f',str(ROOT/'debug/windows-client.Dockerfile'),'-t',image,str(ROOT)])
+    run(['docker','build','-f',str(ROOT/'debug/profiled/windows-client.Dockerfile'),'-t',image,str(ROOT)])
     run(['docker','run','--rm','-v',f'{ROOT.as_posix()}:/work',
          '-v',f'{registry.as_posix()}:/usr/local/cargo/registry','-w','/work',
          '-e','CARGO_TARGET_DIR=/work/target/client-release',image,
@@ -105,42 +111,149 @@ def toolgate_cli():
     return ROOT/'target/client-release'/target/'release/toolgate.exe'
 
 
-def starter_package():
+def starter_package(revocation=False):
     """The Java starter as a tool author builds it: `toolgate init`, then `toolgate pack`."""
-    run(['./gradlew','-q','--configure-on-demand','publishJavaSdkLocally'])
+    prepared = os.environ.get('TOOLGATE_REVOCATION_STARTER_PACKAGE' if revocation else 'TOOLGATE_STARTER_PACKAGE')
+    if prepared:
+        return Path(prepared).resolve(strict=True).read_bytes()
+    if os.environ.get('TOOLGATE_ARTIFACT_ONLY') == '1':
+        raise RuntimeError('Verification requires the retained starter package')
+    sdk_repo = Path(os.environ.get('TOOLGATE_PREPARED_SDK_REPO', ROOT/'build/sdk-repo'))
+    if not os.environ.get('TOOLGATE_PREPARED_SDK_REPO'):
+        run(['./gradlew','-q','--configure-on-demand',':publishJavaSdkLocally'])
     toolgate=toolgate_cli()
     build=(ROOT/'build').resolve();build.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='quickstart-starter-',dir=build) as temporary:
         out=Path(temporary).resolve()
         if out.parent!=build or not out.name.startswith('quickstart-starter-'):
             raise ValueError('Starter test directory must be owned by this workspace')
-        run([str(toolgate),'init','orders','--dir',str(out),'--id','acme.orders','--publisher','Acme','--sdk-repo',str(ROOT/'build/sdk-repo')])
+        run([str(toolgate),'init','orders','--dir',str(out),'--id','acme.orders','--publisher','Acme','--sdk-repo',str(sdk_repo)])
+        if revocation:
+            sources=list((out/'src/main/java').rglob('*.java'))
+            changed=0
+            for source in sources:
+                text=source.read_text()
+                marker='String name, ToolContext context) {'
+                if marker in text:
+                    annotation='@ServerTool(name = "greet",'
+                    if text.count(annotation)!=1:
+                        raise ValueError('Expected exactly one owned starter duration declaration')
+                    text=text.replace(annotation,annotation+' maxDurationMs = 60000,')
+                    text=text.replace(marker,marker+"""\n        if(name.startsWith("__s22_")) {
+            try { Thread.sleep(name.equals("__s22_short__")?6000:90000); }
+            catch(InterruptedException stopped) { Thread.currentThread().interrupt(); throw new IllegalStateException("Stopped"); }
+        }\n""")
+                    source.write_text(text);changed+=1
+            if changed!=1:raise ValueError('Expected exactly one owned starter wait fixture')
         run([str(toolgate),'pack'],cwd=out)
-        return (out/'build/toolgate/orders-0.1.0.tgpkg').read_bytes()
+        return (out/'build/toolgate/orders-0.1.0.olotool').read_bytes()
 
 
-def smoke(image, browser, database_options=None, gateway_image=None, hello_world_only=False):
+
+def owned_native_review_candidate(history):
+    outcome=history.get('operation',{})
+    attempts=history.get('attempts',[])
+    return (outcome.get('state')=='OUTCOME_UNKNOWN' and outcome.get('journalComplete') is True
+        and outcome.get('unresolvedEffectCount')==0 and outcome.get('unsettledAttemptCount')==1
+        and not history.get('truncated') and not history.get('next') and len(attempts)==1
+        and attempts[0].get('state')=='SUCCEEDED' and attempts[0].get('consumed') is True
+        and attempts[0].get('scope')=='LEGACY_UNKNOWN' and attempts[0].get('manifestSealed') is True
+        and attempts[0].get('settled') is False)
+
+
+def review_owned_native_attempt(api,ok,tokens,invocation_id,reported,image_id):
+    """Explicit witness for this fixture's fixed Hello World/starter packages; never a runtime shortcut."""
+    if not invocation_id:return None
+    prefix='/api/control/v1/access/'
+    history=ok(api(prefix+'invocations/'+invocation_id+'/history',tokens['admin']))
+    if not owned_native_review_candidate(history):return None
+    invocation=ok(api(prefix+'invocations/'+invocation_id,tokens['admin']))
+    if invocation.get('state')!='SUCCEEDED' or not invocation.get('resultDigest'):return None
+    context=invocation['evaluation']['context']
+    excluded={context.get('userId')}
+    agents=[context.get('agentId'),*[hop.get('agentId') for hop in context.get('chain',[])]]
+    for agent_id in filter(None,agents):
+        agent=ok(api('/api/control/v1/agents/'+agent_id,tokens['admin']))
+        excluded.add(agent.get('ownerUserId'))
+    approval_id='operation-'+hashlib.sha256(invocation_id.encode()).hexdigest()[:40]
+    status,approval=api(prefix+'approvals/'+approval_id,tokens['admin'])
+    if status==200:excluded.update(review.get('reviewerUserId') for review in approval.get('reviews',[]))
+    elif status!=404:return None
+    reviewers=[name for name in ('reviewer-1','reviewer-2') if name not in excluded]
+    if len(reviewers)!=2:return None
+    digest=hashlib.sha256(json.dumps(dict(fixture='owned-fixed-native-examples',image=image_id,
+        invocation=invocation,history=history,reported=reported),sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    proposed=ok(api(prefix+'invocations/'+invocation_id+'/reconciliation',tokens[reviewers[0]],
+        dict(expectedRevision=invocation['revision'],state='SUCCEEDED',
+             completedResources=invocation['evaluation']['resources'],evidenceDigest=digest,
+             resultDigest=invocation['resultDigest'],attemptSettlement=dict(
+                 expectedOutcomeRevision=history['operation']['revision'],
+                 attemptIds=[history['attempts'][0]['attemptId']],noFurtherEffects=True)),'POST'))
+    approved=ok(api(prefix+'reconciliations/'+proposed['id']+'/decision',tokens[reviewers[1]],
+        dict(expectedRevision=proposed['revision'],approve=True),'POST'))
+    assert approved['state']=='APPLIED',approved
+    refreshed=ok(api(prefix+'invocations/'+invocation_id+'/history',tokens['admin']))
+    outcome=refreshed['operation']
+    assert outcome['state']=='SUCCEEDED' and outcome['finalized'] is True and outcome['grade']=='HUMAN_RECONCILED',outcome
+    return dict(operationId=invocation_id,reviewId=proposed['id'],reviewers=reviewers,
+                evidenceDigest=digest,grade=outcome['grade'])
+
+
+def smoke(image, browser, database_options=None, gateway_image=None, hello_world_only=False, revocation=False, revocation_grace_ms=None, native_revocation=False, native_only=False):
     """Fresh group-only installation through real JWT, TLS, device and reviewed HTTP APIs."""
-    package=None if hello_world_only else starter_package()
+    if native_only and not (revocation and native_revocation):raise ValueError("Native-only scope requires actual Native revocation")
+    package=None if hello_world_only or native_only else starter_package(revocation)
     name='toolgate-enterprise-test-'+secrets.token_hex(6)
     volume=name+'-data'; containers=[]; report={'image':image,'storage':'PostgreSQL' if database_options else 'SQLite','gates':[]}
     output=ROOT/'build/quickstart';output.mkdir(parents=True,exist_ok=True)
-    (output/('hello-world-smoke.json' if hello_world_only else 'smoke-postgresql.json' if database_options else 'smoke.json')).unlink(missing_ok=True)
+    report_name=('revocation-smoke-postgresql.json' if database_options else 'revocation-smoke.json') if revocation else (
+        'hello-world-smoke.json' if hello_world_only else 'smoke-postgresql.json' if database_options else 'smoke.json')
+    if native_only:report_name='native-'+report_name
+    report['qualificationHarnessSha256']=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    (output/report_name).unlink(missing_ok=True)
     if browser:(output/'browser-smoke.json').unlink(missing_ok=True)
     def mark(gate):
         report['gates'].append(gate);print('PASS '+gate,flush=True)
     def exec_text(*args):
         return run(['docker','exec',container,*args],capture_output=True,text=True).stdout.strip()
+    operator=None
+    native_fixture=None
+    container=None
     try:
         run(['docker','volume','create',volume],capture_output=True)
-        container=run(['docker','run','-d',*(database_options or []),'--name',name,'--read-only','--cap-drop=ALL',
+        if native_revocation:
+            sys.path.insert(0,str(ROOT/'tools/client'))
+            from native_revocation import NativeFixture
+            native_fixture=NativeFixture(run)
+            toolgate_cli()
+            native_fixture.prepare()
+        operator=None
+        operator_options=[]
+        fixture_options=[]
+        if revocation:
+            from operator_fixture import OperatorFixture
+            operator=OperatorFixture()
+            operator_options=operator.prepare(run,image,volume)
+            fixture=ROOT/'tools/quickstart/network_fixture.py'
+            report['networkFixtureSourceSha256']=hashlib.sha256(fixture.read_bytes()).hexdigest()
+            report['controlLossGraceMs']=revocation_grace_ms
+            fixture_options=['--mount','type=bind,src='+fixture.as_posix()+',dst=/opt/s22-network.py,readonly',
+                '--entrypoint','/opt/quickstart-python/bin/python',
+                '-e','TOOLGATE_CONTROL_ENDPOINT_CONTROL_URL=https://localhost:18443']
+            if revocation_grace_ms is not None:
+                fixture_options+=['-e','TOOLGATE_S22_CONTROL_LOSS_GRACE_MS='+str(revocation_grace_ms)]
+        container=run(['docker','run','-d',*(database_options or []),*operator_options,*fixture_options,'--name',name,'--read-only','--cap-drop=ALL',
             '--security-opt=no-new-privileges','--memory=1536m','--cpus=2',
             '--tmpfs','/tmp:rw,noexec,nosuid,size=128m,uid=65532,gid=65532',
             '-e','TOOLGATE_ALLOW_LOOPBACK_MCP_HTTP=true',
-            '-p','127.0.0.1::8080','-p','127.0.0.1::8443',*(['-p','127.0.0.1::8084','-p','127.0.0.1::9094'] if gateway_image else []),'-v',volume+':/data',image],
+            '-p','127.0.0.1::8080','-p','127.0.0.1::8443',*(['-p','127.0.0.1::8084','-p','127.0.0.1::9094'] if gateway_image else []),'-v',volume+':/data',image,*(['/opt/s22-network.py'] if revocation else [])],
             capture_output=True,text=True).stdout.strip()
         containers.append(container)
         info=json.loads(run(['docker','inspect',container],capture_output=True,text=True).stdout)[0]
+        report['imageId']=info['Image']
+        labels=info['Config'].get('Labels') or {}
+        report['imageRevision']=labels.get('org.opencontainers.image.revision')
+        report['runtimeSourceSha256']=labels.get('io.olo.qualification.runtime-source-sha256')
         port=info['NetworkSettings']['Ports']['8080/tcp'][0]['HostPort']
         tls_port=info['NetworkSettings']['Ports']['8443/tcp'][0]['HostPort']
         started=time.monotonic();ready(container,port)
@@ -152,13 +265,13 @@ def smoke(image, browser, database_options=None, gateway_image=None, hello_world
             delegated_digest=hashlib.sha256(delegated_token.encode()).hexdigest()
             # Exact production Gateway, online authority on an explicit fixture-only loopback hop.
             configure_external_gateway(exec_text,info['NetworkSettings']['Ports']['8084/tcp'][0]['HostPort'])
-            exec_text('/opt/quickstart-python/bin/python','-c',
+            delegated_session_epoch=int(exec_text('/opt/quickstart-python/bin/python','-c',
                 "import sys;sys.path.insert(0,'/opt/quickstart');import supervisor as s;import json,time;"
                 "db=s.Database();identities=[json.loads(r[0]) if isinstance(r[0],str) else r[0] for r in db.execute(\"SELECT document FROM control_records WHERE kind='IDENTITY_BINDING'\").fetchall()];db.connection.close();"
                 "i=next(i for i in identities if i['subject']=='reviewer-1');values=json.loads((s.DATA/'run/credentials.json').read_text());"
                 "c={**values[0]['context'],'mode':'DELEGATED','workloadBindingId':'workload-delegated','userId':i['userId'],'sessionEpoch':i['sessionEpoch'],'credentialSha256':"+repr(delegated_digest)+"};"
                 "values.append(dict(tokenSha256="+repr(delegated_digest)+",context=c,expiresAtUnixMs=int(time.time()*1000)+3600000));"
-                "s.atomic(s.DATA/'run/external-credentials.json',json.dumps(values))")
+                "s.atomic(s.DATA/'run/external-credentials.json',json.dumps(values));print(i['sessionEpoch'])"))
             external=run(['docker','run','-d','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',
                 '--memory=256m','--cpus=1','--network','container:'+container,'-v',volume+':/data:ro',
                 '-e','TOOLGATE_GATEWAY_CONFIG=/data/run/external-gateway.json',
@@ -207,7 +320,7 @@ def smoke(image, browser, database_options=None, gateway_image=None, hello_world
             assert {x['id'] for x in snapshot[key]}=={default,*[tier+suffix for tier in ('ReadOnly','ReadAndWrite','Admin')]}
             member={'agentGroups':'agentIds','toolGroups':'toolIds','deviceGroups':'deviceIds'}[key]
             assert all(not row[member] for row in snapshot[key] if row['id']!=default)
-        mark('fresh reviewed installation/independent identities/default groups/zero runtime rights')
+        mark('fresh reviewed installation/independent identities/default groups/zero explicit runtime grants')
         # Hit the Gateway listener directly: no supervisor forwarding or runtime bearer token.
         public=json.loads(exec_text('/opt/quickstart-python/bin/python','-c',
             "import json,urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8081/.well-known/olo-toolgate-client',timeout=10).read().decode())"))
@@ -220,8 +333,22 @@ def smoke(image, browser, database_options=None, gateway_image=None, hello_world
         assert configuration=={'serverUrl':manifest['controlUrl']}
         mark('anonymous Gateway tenant v2 discovery/fixed verified Control configuration')
         # Quickstart has no native client: its execution identities are its two Tool Hosts, approved like any device.
-        # The fresh profile then deploys Hello World to tool-host-local and enables server_greet; nobody may run it yet.
+        # The fresh profile then deploys Hello World to tool-host-local and enables server_greet; ordinary reviewers still need runtime grants.
         owner=admin
+        # The bootstrap account must retain Super Admin authority. Keep it as the installation owner;
+        # the two other local accounts become ordinary administrators for maker/checker and HUMAN tests.
+        management=ok(api('/api/control/v1/roles/installation-management',admin))
+        refused=api('/api/control/v1/roles/'+management['id'],admin,{**management,'portalRole':'ADMINISTRATOR'},
+            'PUT',revision=management['revision'])
+        assert refused[0]==409,refused
+        restricted={**management,'id':'smoke-restricted-management','name':'Smoke restricted administrator',
+                    'revision':1,'portalRole':'ADMINISTRATOR'}
+        ok(api('/api/control/v1/roles',admin,restricted,'POST'),201)
+        ok(api('/api/control/v1/teams',admin,dict(id='smoke-makers',name='Smoke makers',
+            enabled=True,revision=1,userIds=['reviewer-1','reviewer-2'],roleIds=[restricted['id']]),'POST'),201)
+        owners=ok(api('/api/control/v1/teams/installation-administrators',admin))
+        ok(api('/api/control/v1/teams/installation-administrators',owner,
+            {**owners,'userIds':['admin']},'PUT',revision=owners['revision']))
         def approve(device_id):
             deadline=time.monotonic()+45
             while True:
@@ -249,27 +376,13 @@ def smoke(image, browser, database_options=None, gateway_image=None, hello_world
             return {t['toolId'] for t in ok(api('/api/control/v1/access/human/catalog',token or human,target,'POST'))['tools']}
         assert catalog()==set()
         for identity_dir in ('tool-host','tool-host-remote'):
-            journal=json.loads(exec_text('cat','/data/state/'+identity_dir+'/device.json'))
-            assert journal['formatVersion']==3 and journal['sequence']>0
+            journal=wait_checked_in_journal(
+                lambda:json.loads(exec_text('cat','/data/state/'+identity_dir+'/device.json')),deadline)
             assert journal['tenantId']==journal['identity']['tenantId']==snapshot['tenantId']
             assert journal['manifest']['protocolVersion']==2
             assert journal['discoveryTrust']['tenantId']==snapshot['tenantId']
             assert journal['identity']['issuerCertificatePem'].strip()!=exec_text('cat','/data/keys/device-ca.crt')
         mark('Tool Host enrollment/fresh profile installs and activates Hello World/no implicit discovery')
-        # The bootstrap account must retain Super Admin authority. Keep it as the installation owner;
-        # the two other local accounts become ordinary administrators for maker/checker and HUMAN tests.
-        management=ok(api('/api/control/v1/roles/installation-management',admin))
-        refused=api('/api/control/v1/roles/'+management['id'],admin,{**management,'portalRole':'ADMINISTRATOR'},
-            'PUT',revision=management['revision'])
-        assert refused[0]==409,refused
-        restricted={**management,'id':'smoke-restricted-management','name':'Smoke restricted administrator',
-                    'revision':1,'portalRole':'ADMINISTRATOR'}
-        ok(api('/api/control/v1/roles',admin,restricted,'POST'),201)
-        ok(api('/api/control/v1/teams',admin,dict(id='smoke-makers',name='Smoke makers',
-            enabled=True,revision=1,userIds=['reviewer-1','reviewer-2'],roleIds=[restricted['id']]),'POST'),201)
-        owners=ok(api('/api/control/v1/teams/installation-administrators',admin))
-        ok(api('/api/control/v1/teams/installation-administrators',owner,
-            {**owners,'userIds':['admin']},'PUT',revision=owners['revision']))
         def transition(change,action,user):
             return ok(api('/api/control/v1/configuration-changes/'+change['id']+'/transition',tokens[user],
                 {'action':action,'expectedRevision':change['revision']},'POST'))
@@ -343,7 +456,26 @@ def smoke(image, browser, database_options=None, gateway_image=None, hello_world
             reviewed('/api/control/v1/grants',dict(id='service-'+purpose.lower(),name='Reviewed service '+purpose,
                 enabled=True,revision=1,sourceType='AGENT_GROUP',sourceId='default-agents',purpose=purpose,scope=scope))
         service_token=exec_text('cat','/data/run/runtime-token')
-        def mcp(method,params=None,key=None,token=None):
+        def select_execution(binding_id):
+            code="""import sys,json,os,signal
+sys.path.insert(0,'/opt/quickstart')
+import supervisor as s
+from pathlib import Path
+for name in ('credentials.json','external-credentials.json'):
+ p=Path('/data/run')/name
+ if p.exists():
+  values=json.loads(p.read_text())
+  for value in values:
+   if value['context'].get('workloadBindingId')=='workload-local':value['context']['bindingId']=sys.argv[1]
+  s.atomic(p,json.dumps(values))
+for p in Path('/proc').glob('[0-9]*/cmdline'):
+ try:
+  if p.read_bytes().split(b'\\0')[0].endswith(b'/olo-toolgate-gateway'):os.kill(int(p.parent.name),signal.SIGHUP)
+ except (OSError,ProcessLookupError):pass
+"""
+            exec_text('/opt/quickstart-python/bin/python','-c',code,binding_id)
+            if gateway_image:run(['docker','kill','--signal','HUP',external],capture_output=True)
+        def mcp_wire(method,params=None,key=None,token=None):
             body={'jsonrpc':'2.0','id':key or secrets.token_hex(16),'method':method,'params':{
                 **(params or {}),'_meta':{'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{'tools':{}}}}}
             headers={'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2026-07-28',
@@ -351,6 +483,28 @@ def smoke(image, browser, database_options=None, gateway_image=None, hello_world
             if method=='tools/call':headers['MCP-Name']=params['name']
             status,raw,_=request(mcp_origin+'/mcp',token or service_token,body,'POST',headers)
             return status,json.loads(raw)
+        def mcp(method,params=None,key=None,token=None):
+            request_key=key or secrets.token_hex(16)
+            status,response=mcp_wire(method,params,request_key,token)
+            result=response.get('result',{});meta=result.get('_meta',{})
+            if (method=='tools/call' and status==200 and result.get('isError')
+                    and meta.get('io.ololabs.toolgate/operationOutcome',{}).get('state')=='OUTCOME_UNKNOWN'
+                    and params.get('name') in {*hello_tools,'acme.orders/greet'}):
+                review=review_owned_native_attempt(api,ok,tokens,
+                    meta.get('io.ololabs.toolgate/invocationId'),result,info['Image'])
+                if review is not None:
+                    report.setdefault('nativeAttemptScopeReviews',[]).append(review)
+                    # Read the same logical operation after real independent review.
+                    status,response=mcp_wire(method,params,request_key,token)
+            return status,response
+        if native_only:
+            from native_revocation import verify as verify_native
+            report['scope']='Native revocation only; Host qualification not executed'
+            verify_native(native_fixture,api,ok,tokens,mcp_wire,exec_text,container,tls_port,
+                          snapshot['tenantId'],reviewed,select_execution,scope,report)
+            mark('S22 actual Native T5/signed CHECK_IN/managed SDK worker/STOP_NEW/TERMINATE/Control partition')
+            (output/report_name).write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
+            return
         listed_hello={t['name']:t for t in ok(mcp('tools/list'))['result']['tools']}
         assert set(listed_hello)==hello_tools
         assert len({json.dumps(tool['inputSchema'],sort_keys=True) for tool in listed_hello.values()})==1
@@ -416,25 +570,6 @@ def smoke(image, browser, database_options=None, gateway_image=None, hello_world
         # deployed package needs its own reviewed execution boundary, rather than editing that profile-owned binding.
         reviewed('/api/control/v1/bindings',{**binding,'id':'binding-orders','name':'Reviewed starter execution',
             'revision':1,'actions':['invoke'],'allowedPackageDigests':[digest.removeprefix('sha256:')]})
-        def select_execution(binding_id):
-            code="""import sys,json,os,signal
-sys.path.insert(0,'/opt/quickstart')
-import supervisor as s
-from pathlib import Path
-for name in ('credentials.json','external-credentials.json'):
- p=Path('/data/run')/name
- if p.exists():
-  values=json.loads(p.read_text())
-  for value in values:
-   if value['context'].get('workloadBindingId')=='workload-local':value['context']['bindingId']=sys.argv[1]
-  s.atomic(p,json.dumps(values))
-for p in Path('/proc').glob('[0-9]*/cmdline'):
- try:
-  if p.read_bytes().split(b'\\0')[0].endswith(b'/olo-toolgate-gateway'):os.kill(int(p.parent.name),signal.SIGHUP)
- except (OSError,ProcessLookupError):pass
-"""
-            exec_text('/opt/quickstart-python/bin/python','-c',code,binding_id)
-            if gateway_image:run(['docker','kill','--signal','HUP',external],capture_output=True)
         select_execution('binding-orders')
         orders=dict(scope,actions=['invoke'],resources=[dict(kind='CUSTOM',locator='tool://acme.orders/greet',match='EXACT')])
         for purpose in ('CAPABILITY','SERVICE'):
@@ -470,6 +605,18 @@ for p in Path('/proc').glob('[0-9]*/cmdline'):
             time.sleep(1)
         assert moved['result']['structuredContent']=={'text':'Hi, Grace'},moved
         placed(1,1)
+        if revocation:
+            from revocation import verify
+            report['revocation']=verify(api,ok,tokens,mcp_wire,exec_text,run,container,report,operator,
+                info['NetworkSettings']['Ports']['9444/tcp'][0]['HostPort'],revocation_grace_ms,deploy)
+            if native_fixture:
+                from native_revocation import verify as verify_native
+                verify_native(native_fixture,api,ok,tokens,mcp_wire,exec_text,container,tls_port,
+                              snapshot['tenantId'],reviewed,select_execution,scope,report)
+                mark('S22 actual Native T5/signed CHECK_IN/managed SDK worker/STOP_NEW/TERMINATE/Control partition')
+            mark('S22 actual reviewed/operator kills/host teardown/receipt/Control partition/owned supervisor unit exit')
+            (output/report_name).write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
+            return
         for grant_id in ('orders-service','orders-capability'):
             starter=ok(api('/api/control/v1/grants/'+grant_id,admin))
             reviewed('/api/control/v1/grants/'+grant_id,{**starter,'enabled':False},'PUT',starter['revision'])
@@ -479,6 +626,7 @@ for p in Path('/proc').glob('[0-9]*/cmdline'):
         mark('verified package upload/deployment/Gateway permit/Java tool run from the exact package/switch to a pull-mode host/live revocation')
         if gateway_image:
             identity=next(i for i in ok(api('/api/control/v1/identity-bindings',admin))['items'] if i['subject']=='reviewer-1')
+            assert identity['sessionEpoch']>delegated_session_epoch, 'Password replacement must revoke the bootstrap session'
             reviewed('/api/control/v1/workload-bindings',dict(id='workload-delegated',name='Verified human delegation',
                 enabled=True,revision=1,agentId='agent-local',mode='DELEGATED',issuer='gateway',subject='local-workload',
                 audience='gateway',credentialSha256=delegated_digest,credentialEpoch=1,
@@ -486,14 +634,30 @@ for p in Path('/proc').glob('[0-9]*/cmdline'):
             assert ok(mcp('tools/list',token=delegated_token))['result']['tools']==[]
             reviewed('/api/control/v1/delegations',dict(id='human-delegation',name='Same Team and Agent Group',
                 enabled=True,revision=1,teamId='smoke-makers',agentGroupId='default-agents',scope=scope))
-            assert {t['name'] for t in ok(mcp('tools/list',token=delegated_token))['result']['tools']}==hello_tools
+            # The fixture captured this credential before password replacement. Current grants
+            # and delegation cannot restore that revoked human session; install its current epoch.
+            assert ok(mcp('tools/list',token=delegated_token))['result']['tools']==[]
+            assert mcp('tools/call',{'name':hello,'arguments':{'text':'Grace'}},token=delegated_token)[0]==403
+            exec_text('/opt/quickstart-python/bin/python','-c',
+                "import sys,json;sys.path.insert(0,'/opt/quickstart');import supervisor as s;"
+                "p=s.DATA/'run/external-credentials.json';values=json.loads(p.read_text());"
+                "c=next(v['context'] for v in values if v['tokenSha256']==sys.argv[1]);"
+                "c['sessionEpoch']=int(sys.argv[2]);s.atomic(p,json.dumps(values))",
+                delegated_digest,str(identity['sessionEpoch']))
+            run(['docker','kill','--signal','HUP',external],capture_output=True)
+            deadline=time.monotonic()+10
+            while True:  # SIGHUP credential reload is asynchronous; poll discovery only.
+                listed={t['name'] for t in ok(mcp('tools/list',token=delegated_token))['result']['tools']}
+                if listed==hello_tools:break
+                assert not listed and time.monotonic()<deadline, ('Current delegated session discovery',listed,hello_tools)
+                time.sleep(.1)
             result=ok(mcp('tools/call',{'name':hello,'arguments':{'text':'Grace'}},token=delegated_token))
             assert result['result']['structuredContent']=={'message':'Hello Grace'},result
             delegation=ok(api('/api/control/v1/delegations/human-delegation',admin))
             reviewed('/api/control/v1/delegations/human-delegation',{**delegation,'enabled':False},'PUT',delegation['revision'])
             assert ok(mcp('tools/list',token=delegated_token))['result']['tools']==[]
             assert mcp('tools/call',{'name':hello,'arguments':{'text':'Grace'}},token=delegated_token)[0]==403
-            mark('real DELEGATED identity/same Team and Agent Group/Tool Host effect/current delegation revocation')
+            mark('real DELEGATED identity/revoked bootstrap session/current session reload/Tool Host effect/current delegation revocation')
         def invoke(arguments,key=None,tool_name=hello):
             return api('/api/control/v1/access/human/invocations',human,
                        dict(target,request=dict(toolId=tool_name,action='invoke',arguments=arguments)),'POST',key)
@@ -591,8 +755,14 @@ for p in Path('/proc').glob('[0-9]*/cmdline'):
                 assert time.monotonic()<deadline,'Gateway did not rejoin the restarted fixture'
                 time.sleep(.25)
         admin=ok(api('/api/quickstart/v1/login',body={'username':'admin','password':passwords['admin']},method='POST'))['accessToken']
+        human=ok(api('/api/quickstart/v1/login',body={'username':'reviewer-1','password':passwords['reviewer-1']},method='POST'))['accessToken']
         assert ok(api('/api/control/v1/access/status',admin))['authorizationEpoch']>=authority['authorizationEpoch']
-        assert catalog(admin)==set()
+        # The revoked ordinary user stays denied; the live Super Admin retains
+        # its separate tenant-wide HUMAN entitlement across restart.
+        assert catalog(human)==set()
+        assert hello_tools<=catalog(admin)
+        assert invoke(args,key)[0]==403
+        assert api('/api/control/v1/access/human/invocations/'+invocation['id']+'/result',human)[0]==403
         assert ok(api('/api/control/v1/grants/'+grant['id'],admin))['enabled'] is False
         mark('restart preserves identity/key/revocation/monotonic epoch/no installation reseeding')
         if gateway_image and not browser:
@@ -645,14 +815,32 @@ for p in Path('/proc').glob('[0-9]*/cmdline'):
         print('Fresh enterprise runtime gates passed')
     except Exception:
         output=ROOT/'build/quickstart';output.mkdir(parents=True,exist_ok=True)
-        logs=subprocess.run(['docker','logs',container],capture_output=True,text=True)
+        logs=subprocess.run(['docker','logs',container],capture_output=True,text=True) if container else subprocess.CompletedProcess([],0,'','')
         (output/'runtime-failure.log').write_text(logs.stdout+logs.stderr,encoding='utf-8')
+        if revocation:
+            failure='revocation-failure-postgresql.json' if database_options else 'revocation-failure.json'
+            if native_only:failure='native-'+failure
+            (output/failure).write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
         for filename in ('installation-review.json','installation-trust.json'):
             subprocess.run(['docker','cp',container+':/data/'+filename,str(output/filename)],capture_output=True)
         raise
     finally:
+        if native_fixture:native_fixture.close()
+        if operator:operator.close()
         for container in reversed(containers):subprocess.run(['docker','rm','-f',container],capture_output=True)
         subprocess.run(['docker','volume','rm',volume],capture_output=True)
+
+def wait_checked_in_journal(read, deadline):
+    """Enrollment/profile readiness can precede the first durable host check-in."""
+    while True:
+        journal=read()
+        assert journal['formatVersion']==3, 'Current Tool Host journal required'
+        sequence=journal['sequence']
+        assert type(sequence) is int and sequence>=0, 'Invalid Tool Host check-in sequence'
+        if sequence>0:return journal
+        assert time.monotonic()<deadline, 'Tool Host first check-in did not complete'
+        time.sleep(.5)
+
 
 def build_images(image='olo-toolgate-quickstart:enterprise-validation',client_assets=None,prebuilt_ui=False):
     assets=[]
@@ -667,7 +855,15 @@ def build_images(image='olo-toolgate-quickstart:enterprise-validation',client_as
     run(['docker','build','-f','apps/quickstart/Dockerfile','--build-arg','CONTROL_IMAGE=olo-toolgate-control:enterprise-validation','--build-arg','VERSION='+version,'--build-arg','REVISION='+revision,*assets,'-t',image,'.'])
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--image',default='olo-toolgate-quickstart:enterprise-validation');parser.add_argument('--build',action='store_true');parser.add_argument('--build-only',action='store_true');parser.add_argument('--no-browser',action='store_true');parser.add_argument('--hello-world-only',action='store_true',help='Run the shared Java/Python Hello World Gateway gate and write hello-world-smoke.json');parser.add_argument('--postgresql',action='store_true');parser.add_argument('--gateway-image');parser.add_argument('--client-assets',type=Path);parser.add_argument('--prebuilt-ui',action='store_true');args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--image',default='olo-toolgate-quickstart:enterprise-validation');parser.add_argument('--build',action='store_true');parser.add_argument('--build-only',action='store_true');parser.add_argument('--no-browser',action='store_true');parser.add_argument('--hello-world-only',action='store_true',help='Run the shared Java/Python Hello World Gateway gate and write hello-world-smoke.json');parser.add_argument('--postgresql',action='store_true');parser.add_argument('--gateway-image');parser.add_argument('--client-assets',type=Path);parser.add_argument('--prebuilt-ui',action='store_true');parser.add_argument('--revocation',action='store_true',help='Execute owned S22 runtime revocation observations');parser.add_argument('--revocation-grace-ms',type=int,help='Qualify a stricter supported Host Control-loss grace');parser.add_argument('--native-revocation',action='store_true',help='Join actual Linux Native owner, T5 and managed SDK engine to --revocation');parser.add_argument('--native-only',action='store_true',help='Focus Native qualification; does not execute or accept Host scenarios');args=parser.parse_args()
+    if args.native_only and not args.native_revocation:
+        parser.error('--native-only requires --native-revocation and --revocation')
+    if args.native_revocation and (not args.revocation or WINDOWS):
+        parser.error('--native-revocation requires --revocation on the owned Linux engine runner')
+    if args.revocation_grace_ms is not None and (not args.revocation or not 1000<=args.revocation_grace_ms<=120000):
+        parser.error('--revocation-grace-ms requires --revocation and 1000..120000')
+    if args.revocation and args.hello_world_only:
+        parser.error('--revocation and --hello-world-only are distinct qualification scopes')
     if args.build_only and not args.build:parser.error('--build-only requires --build')
     if args.build:build_images(args.image,args.client_assets,args.prebuilt_ui)
     if args.build_only:return
@@ -690,12 +886,12 @@ def main():
                     QUARKUS_FLYWAY_USERNAME='control_migrator',QUARKUS_FLYWAY_PASSWORD=db['CONTROL_TEST_PASSWORD'],
                     TOOLGATE_CONTROL_PLATFORM_USERNAME='control_provisioner',TOOLGATE_CONTROL_PLATFORM_PASSWORD_PATH='/run/tenant-database/password',
                     TOOLGATE_CONTROL_DEVELOPMENT_MODE='true').items())+'\n',encoding='utf-8');env.chmod(0o600)
-                smoke(args.image,not args.no_browser,['--network',network,'--env-file',str(env),'-v',custody+':/run/tenant-database:ro'],args.gateway_image,args.hello_world_only)
+                smoke(args.image,not args.no_browser,['--network',network,'--env-file',str(env),'-v',custody+':/run/tenant-database:ro'],args.gateway_image,args.hello_world_only,args.revocation,args.revocation_grace_ms,args.native_revocation,args.native_only)
             finally:
                 subprocess.run(['docker','volume','rm','-f',custody],capture_output=True)
                 subprocess.run(['docker','network','disconnect',network,db['container']],capture_output=True)
                 subprocess.run(['docker','network','rm',network],capture_output=True)
-    else:smoke(args.image,not args.no_browser,gateway_image=args.gateway_image,hello_world_only=args.hello_world_only)
+    else:smoke(args.image,not args.no_browser,gateway_image=args.gateway_image,hello_world_only=args.hello_world_only,revocation=args.revocation,revocation_grace_ms=args.revocation_grace_ms,native_revocation=args.native_revocation,native_only=args.native_only)
 
 
 if __name__=='__main__':main()

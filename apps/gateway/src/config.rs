@@ -57,12 +57,16 @@ pub struct Config {
     /// OLO user credentials issued by Control (M3.4); without it, HUMAN bearers are refused.
     #[serde(default)]
     pub user_credentials: Option<crate::user_credential::Settings>,
+    /// Operator Insights admission counters (ADR 031); off unless the mode is BASIC or DETAILED.
+    #[serde(default)]
+    pub insights: crate::insights::Settings,
 }
 
 impl Config {
     /// Invalid or unbounded configuration prevents startup.
     pub fn validate(&self, _contracts: &Contracts, _now: u64) -> Result<(), &'static str> {
         self.control.validate()?;
+        self.insights.validate()?;
         if let Some(users) = &self.user_credentials {
             users.validate()?;
         }
@@ -99,8 +103,12 @@ impl Config {
             return Err("at most 64 Tool Hosts");
         }
         let mut hosts = std::collections::BTreeSet::new();
+        let mut host_origins = std::collections::BTreeSet::new();
         for route in &self.tool_hosts {
             route.validate()?;
+            if !host_origins.insert(route.url.trim_end_matches('/')) {
+                return Err("each Tool Host origin is listed once");
+            }
             if !hosts.insert(&route.host_id) {
                 return Err("each Tool Host id is listed once");
             }

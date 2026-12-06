@@ -8,21 +8,32 @@ import java.util.function.Function;
 
 /** Transaction port. Data, audit and idempotency must share a commit/rollback boundary. */
 public interface Store {
+    /** The deployment's Operator Insights mode (ADR 031); NONE unless the store is configured otherwise. */
+    default io.ololabs.toolgate.contracts.v2.InsightsMode insightsMode(){return io.ololabs.toolgate.contracts.v2.InsightsMode.NONE;}
     <T> T transaction(TenantId tenant, boolean write, Function<Session, T> work);
     record ConsoleDeviceRecord(String sessionId,String userId,String deviceId,String nonceDigest,String codeDigest,String csr,String fingerprint,long expiresAt,long verifiedAt){}
     interface Session {
+        default NativeFileStore nativeFiles(){throw Failure.unavailable();}
         default java.util.List<IdentityKey> identityKeys(){throw Failure.unavailable();}
         /** Platform provisioning only; the runtime database role has SELECT access. */
         default void initializeIdentityKey(IdentityKey key){throw Failure.unavailable();}
         default RuntimeProfile runtimeProfile(){return null;}
         default void initializeRuntimeProfile(RuntimeProfile profile){throw Failure.unavailable();}
+        default KillStore kills(){throw Failure.unavailable();}
+        default EffectStore effects(){throw Failure.unavailable();}
+        default EffectConsentStore effectConsents(){throw Failure.unavailable();}
         default EnterpriseStore enterprise() { throw Failure.unavailable(); }
         default FleetStore fleet() { throw Failure.unavailable(); }
+        default TriggerStore triggers() { throw Failure.unavailable(); }
         default BuilderStore builder() { throw Failure.unavailable(); }
         default McpStore mcp() { throw Failure.unavailable(); }
         default PackageStore packages() { throw Failure.unavailable(); }
+        default WorkflowProfileStore workflowProfiles() { throw Failure.unavailable(); }
+        default WorkflowRunStore workflowRuns() { throw Failure.unavailable(); }
+        default ApplicationEventStore applicationEvents() { throw Failure.unavailable(); }
         default McpServerStore mcpServers() { throw Failure.unavailable(); }
         default RunEventStore runEvents() { throw Failure.unavailable(); }
+        default InsightsStore insights() { throw Failure.unavailable(); }
         Directory load();
         /** Digest of this tenant's current directory; adapters may reuse a version-checked immutable snapshot. */
         default String adoptionDigest(TenantId tenant, Codec codec) { return EndpointAdoptions.digest(codec, tenant, load()); }
@@ -39,9 +50,18 @@ public interface Store {
         default void audit(String actor, String operation, String target, long revision, String requestId, String digest) {
             audit(actor, operation, target, revision, requestId, digest, null);
         }
-        /** {@code evidence}: canonical {@code ControlAuditEvidence} JSON of an invocation event, or null (M4.4). */
+        /** {@code evidence}: canonical operation-specific audit evidence JSON, or null. */
         void audit(String actor, String operation, String target, long revision, String requestId, String digest, String evidence);
         String auditPage(long after, int limit);
+        default java.util.List<io.ololabs.toolgate.contracts.v2.WorkflowRunProgressEvent> workflowProgress(String runId,long after,int limit){throw Failure.unavailable();}
+        /** ADR 061: the tenant's committed chain head; {@link AuditChain.Head#EMPTY} before the first row. */
+        default AuditChain.Head auditHead() { throw Failure.unavailable(); }
+        /** ADR 061: stored chain rows after {@code afterIndex}, in chain order, bounded by {@code limit}. */
+        default java.util.List<AuditChain.Entry> auditChain(long afterIndex, int limit) { throw Failure.unavailable(); }
+        /** ADR 062: the tenant's highest recorded anchor, or null. The record is untrusted until verified. */
+        default AuditAnchoring.Recorded latestAuditAnchor() { throw Failure.unavailable(); }
+        /** ADR 062: insert-only record of an anchor already published to the external sink. */
+        default void recordAuditAnchor(AuditAnchoring.Recorded anchor) { throw Failure.unavailable(); }
         long bundleSequence();
         BundleRecord bundle(long sequence);
         void publishBundle(BundleRecord bundle);

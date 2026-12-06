@@ -81,6 +81,22 @@ public final class PackageCompatibility {
         JsonNode protocol = protocol(manifest), hostProtocol = registration.path("protocol");
         if (!overlaps(protocol, hostProtocol.path("min").asLong(0), hostProtocol.path("max").asLong(-1)))
             problems.add("Tool Host " + hostId + " speaks protocol " + range(hostProtocol) + ", the package needs " + range(protocol));
+        boolean nativeTier=false,ociTier=false;
+        for(var tier:registration.path("tiers")){nativeTier|=tier.asText().equals("HOST_NATIVE");ociTier|=tier.asText().equals("OCI_SANDBOX");}
+        var serverRuntimes=new java.util.HashSet<String>();
+        for(var tool:manifest.path("tools"))if(tool.path("descriptor").path("kind").asText().equals("SERVER"))serverRuntimes.add(tool.path("runtimeId").asText());
+        for(var runtime:manifest.path("runtimes"))if(serverRuntimes.contains(runtime.path("runtimeId").asText())){
+            boolean pinned=runtime.hasNonNull("baseImageDigest");
+            boolean supportedOci=runtime.path("runtimeId").asText().equals("python")
+                    &&runtime.path("language").asText().equals("python")
+                    ||runtime.path("runtimeId").asText().equals("jvm")
+                    &&runtime.path("language").asText().equals("java")
+                    &&runtime.path("version").asText().equals("21");
+            if(pinned&&(!ociTier||!supportedOci))
+                problems.add("Tool Host "+hostId+" cannot provide this image-bound OCI runtime");
+            else if(!pinned&&ociTier&&!nativeTier)
+                problems.add("Tool Host "+hostId+" requires a pinned runtime image");
+        }
         return problems;
     }
 

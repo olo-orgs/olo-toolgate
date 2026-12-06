@@ -1,8 +1,11 @@
 # Contributing to OLO ToolGate
 
-Start with the [development guide](docs/development/README.md), the
-[component map](docs/architecture/component-map.md), and your component's README.
-You do not need to understand the entire platform to fix one issue.
+New here? Start with [one small contribution](docs/contributors/good-first-contributions.md).
+Choose documentation, a Python tool, a Java tool or a text-only bot and follow
+the fork-to-PR walkthrough. You do not need to understand the entire platform
+to fix one issue. For component work, continue with the
+[development guide](docs/development/README.md),
+[component map](docs/architecture/component-map.md), and component README.
 
 ## Set up and choose work
 
@@ -11,8 +14,10 @@ git clone https://github.com/olo-labs/olo-toolgate.git
 cd olo-toolgate
 ```
 
-Follow the [implemented setup and verification commands](docs/development/README.md).
-`make dev` is still a scaffold; it does not start the application.
+Choose the [dev container or native setup](docs/development/README.md) and follow
+the verification commands there.
+The dev container starts the local source-built stack automatically. On a native
+setup, `make dev` starts it; `make stop` retains its data.
 Use [good first contributions](docs/contributors/good-first-contributions.md)
 or open GitHub issues to choose a focused task.
 Discuss large changes in an issue before implementation.
@@ -20,8 +25,8 @@ Discuss large changes in an issue before implementation.
 ## Design and implementation
 
 - Keep authorization, administration and execution responsibilities within the
-  [documented boundaries](ARCHITECTURE.md). Create an [ADR](docs/adr/README.md)
-  before changing trust, cryptography, package formats, persistence or public compatibility.
+  [documented boundaries](ARCHITECTURE.md). Review the design in an issue before changing trust, cryptography, package
+  formats, persistence or public contracts; update the owning current architecture guide.
 - Put cross-component contracts in `packages/contracts/schemas/` and OpenAPI in
   `packages/contracts/openapi/`. Regenerate bindings through the
   [schema workflow](docs/development/schema-workflow.md).
@@ -32,10 +37,13 @@ Discuss large changes in an issue before implementation.
 
 ## Before a pull request
 
-- Add your contributor details and release-note changes as a versioned YAML
-  [fragment](.changes/README.md) under `.changes/v0.1.0-beta.1/`. Copy the
-  [fully annotated sample](.changes/RELEASE-NOTE-SAMPLE.yaml), rename it with the next
-  available sequence number and your name, and replace the example information.
+- Contributor [fragments](.changes/README.md) are optional and credit actual people.
+  Do not add OpenAI, Codex, ChatGPT or other AI-assistant identities as contributors,
+  owners or reviewers, and do not invent human attribution for AI-assisted work.
+  Describe user-visible changes in `CHANGELOG.md` when appropriate.
+- Leave tracked `RELEASE-NOTES.md` files unchanged in pull requests. The release
+  process generates current release notes from the versions, changelog and optional
+  human-contributor fragments. The PR policy check enforces this boundary.
 - Run the relevant [verification commands](docs/testing/README.md), including
   `python tools/check.py` for the full repository check. Java changes also use
   `./gradlew javaCheck` (`gradlew.bat javaCheck` on Windows).

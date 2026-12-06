@@ -30,6 +30,16 @@ class LocalCiTests(unittest.TestCase):
         self.assertIn('3.10', matrix['reason'])
         self.assertNotIn(matrix['id'], local.replayable_jobs(rows))
 
+    def test_artifacthub_registry_publication_is_not_replayed(self):
+        rows = local.inventory(self.workflows)
+        metadata = next(row for row in rows if row['id'] == 'artifacthub.metadata')
+        self.assertEqual(metadata['kind'], 'publication')
+        self.assertNotIn(metadata['id'], local.replayable_jobs(rows))
+        code, report, called = self.run_mocked(['artifacthub.metadata'])
+        self.assertFalse(called)
+        self.assertFalse(report['passed'])
+        self.assertNotEqual(code, 0)
+
     def test_replayable_selection_follows_inventory_without_a_second_job_list(self):
         rows = local.inventory(self.workflows)
         rows.append(dict(id='future.validation', kind='replay'))
@@ -59,10 +69,15 @@ class LocalCiTests(unittest.TestCase):
     def test_yaml_changes_flow_into_replay_without_mutating_source(self):
         source = self.workflows['foundation']['jobs']['scans']
         source['needs'] = 'preflight-fixture'
-        source['steps'][1]['with']['java-version'] = '25'
+        next(step for step in source['steps'] if 'run' in step)['run'] = 'python3 tools/ci/select_java.py --fixture-change'
         source['steps'].append({'name': 'New gate', 'run': 'python tools/new_gate.py'})
         body = local.replay_document('foundation.scans', self.workflows)['jobs']['replay']
-        expected=copy.deepcopy(source['steps'])
+        expected=copy.deepcopy([step for step in source['steps']
+                                if step.get('with',{}).get('name') != 'manual-development-source'
+                                and step.get('uses') != './.github/actions/java-dependency-cache'])
+        for step in expected:
+            if step.get('name') == 'Derive build versions from version.json':
+                del step['env']
         del expected[0]['with']['ref']
         expected.insert(1, copy.deepcopy(local.WORKSPACE_SETUP))
         self.assertEqual(body['steps'][1:], expected)
@@ -72,14 +87,24 @@ class LocalCiTests(unittest.TestCase):
         body['steps'].clear()
         self.assertTrue(source['steps'])
 
+    def test_version_initialization_replay_removes_only_the_reviewed_token_context(self):
+        source = self.workflows['foundation']['jobs']['python']
+        original = next(step for step in source['steps'] if step.get('name') == 'Derive build versions from version.json')
+        replay = local.replay_document('foundation.python', self.workflows)['jobs']['replay']
+        self.assertNotIn('github.token', json.dumps(replay))
+        self.assertEqual(original['env'], {'GH_TOKEN': '${{ github.token }}'})
+        original['run'] += 'gh release create unsafe\n'
+        with self.assertRaisesRegex(ValueError, 'publication or credentials'):
+            local.replay_document('foundation.python', self.workflows)
+
     def test_jobs_consuming_same_run_artifacts_are_staged_not_replayed(self):
         rows = {row['id']: row for row in local.inventory(self.workflows)}
-        for key in ('foundation.browser', 'foundation.java', 'foundation.core-mcp', 'foundation.check'):
+        for key in ('foundation.rust', 'foundation.examples', 'foundation.browser', 'foundation.java', 'foundation.core-mcp', 'foundation.check'):
             with self.subTest(job=key):
                 self.assertEqual(rows[key]['kind'], 'staged')
                 self.assertIn('same run', rows[key]['reason'])
                 self.assertNotIn(key, local.replayable_jobs(list(rows.values())))
-        for key in ('foundation.python', 'foundation.ui', 'foundation.rust', 'foundation.examples', 'foundation.scans'):
+        for key in ('foundation.python', 'foundation.ui', 'foundation.scans'):
             with self.subTest(job=key):
                 self.assertEqual(rows[key]['kind'], 'replay')
 
@@ -162,6 +187,15 @@ class LocalCiTests(unittest.TestCase):
         self.assertEqual(self.workflows['ci']['on']['push'], {'branches': ['**']})
         self.assertEqual(set(self.workflows['development-release']['on']), {'workflow_call'})
         self.assertEqual(set(self.workflows['manual-development-release']['on']), {'workflow_dispatch'})
+
+    def test_local_foundation_checks_checkout_without_consuming_a_hosted_overlay(self):
+        document=self.workflows['foundation']
+        body=local.replay_body('foundation.python',document,document['jobs']['python'])
+        self.assertFalse(any(s.get('with',{}).get('name')=='manual-development-source' for s in body['steps']))
+        altered=copy.deepcopy(document['jobs']['python'])
+        step=next(s for s in altered['steps'] if s.get('with',{}).get('name')=='manual-development-source')
+        step['with']['name']='unreviewed-source'
+        with self.assertRaisesRegex(ValueError,'conditional steps'): local.validate_replay('foundation.python',document,altered)
 
     def test_loader_accepts_yaml_extension_and_all_on_forms(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -268,7 +302,7 @@ class LocalCiTests(unittest.TestCase):
             description = 'composition.md \u00a72; \u03bb'
             (schemas / 'fixture.json').write_text(json.dumps({'$defs': {
                 'Fixture': {'type': 'object', 'description': description}}}, ensure_ascii=False), encoding='utf-8')
-            with patch.object(generate, 'CONTRACTS', contracts), patch('pathlib.io.open', windows_open):
+            with patch.object(generate, 'CONTRACTS', contracts), patch('io.open', windows_open):
                 self.assertEqual(generate.definitions('v2')['Fixture']['description'], description)
 
     def run_mocked(self, selected=None, failure=False, fingerprints=None):
@@ -306,10 +340,12 @@ class LocalCiTests(unittest.TestCase):
         self.assertTrue(any(row['status'] == 'not-selected' for row in report['jobs']))
 
     def test_selecting_publication_never_executes_it(self):
-        code, report, calls = self.run_mocked(['release-images.publish'])
-        self.assertEqual(code, 2)
-        self.assertEqual(calls, [])
-        self.assertFalse(report['passed'])
+        for job in ('release-images.publish', 'build-release.claim'):
+            with self.subTest(job=job):
+                code, report, calls = self.run_mocked([job])
+                self.assertEqual(code, 2)
+                self.assertEqual(calls, [])
+                self.assertFalse(report['passed'])
 
     def test_command_failure_is_recorded(self):
         code, report, _ = self.run_mocked(['preflight.metadata'], failure=True)

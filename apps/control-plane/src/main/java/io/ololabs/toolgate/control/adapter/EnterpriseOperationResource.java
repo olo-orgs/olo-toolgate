@@ -19,9 +19,9 @@ public class EnterpriseOperationResource {
     @Inject EnterpriseOperations operations;@Inject VerifiedActors actors;@Inject ContractCodec codec;
     @Inject EndpointService endpoints;@Inject PostgresStore store;@Inject RoutingContext routing;
     @Inject io.quarkus.security.identity.SecurityIdentity security;
-    @Inject VaultResource vault;
+    @Inject VaultResource vault;@Inject TargetStatusClient targetStatus;
     @Inject DirectoryService directory;
-    @Inject ServerPackages packages;@Inject Correlation correlation;
+    @Inject ServerPackages packages;@Inject Correlation correlation;@Inject InsightsService insights;
     /** v2 bodies extend these endpoints for Tool Hosts; a v2 body is recognised by a field only it has. */
     private boolean v2(String document,String field){return ((com.fasterxml.jackson.databind.JsonNode)codec.value(body(document))).has(field);}
     @POST @Path("simulate") @Consumes("application/json") @io.quarkus.security.Authenticated
@@ -45,6 +45,14 @@ public class EnterpriseOperationResource {
     private static Failure unauthorized(){return new Failure(ErrorCode.UNAUTHORIZED,401,"Direct device certificate required");}
     @GET @Path("health") @RolesAllowed("toolgate-relay-gateway")
     public Response health(){var actor=gateway();store.transaction(actor.tenant(),false,tx->{tx.load();tx.enterprise().authorizationEpoch();return null;});return Response.ok("{\"ready\":true}").header("Cache-Control","no-store").build();}
+    /** Gateway admission counters for Operator Insights (ADR 031); best-effort, deduplicated by (gateway, epoch, sequence). */
+    @POST @Path("insights/admissions") @Consumes("application/json") @RolesAllowed("toolgate-relay-gateway")
+    public Response insightsAdmissions(String document){var actor=gateway();var batch=codec.model(body(document),io.ololabs.toolgate.contracts.v2.InsightsAdmissionBatch.class);
+        return Response.ok(codec.json(insights.ingest(actor.tenant(),batch,System.currentTimeMillis()))).header("Cache-Control","no-store").build();}
+    /** DETAILED Insights spans from the Gateway, for invocations of its own tenant (ADR 031 §9). */
+    @POST @Path("insights/spans") @Consumes("application/json") @RolesAllowed("toolgate-relay-gateway")
+    public Response insightsSpans(String document){var actor=gateway();var batch=codec.model(body(document),io.ololabs.toolgate.contracts.v2.InsightsSpanBatch.class);
+        return Response.ok(codec.json(insights.ingestSpans(actor.tenant(),tx->new InsightsService.SpanSender(io.ololabs.toolgate.contracts.v2.InsightsSpanSource.GATEWAY,null),null,batch,System.currentTimeMillis()))).header("Cache-Control","no-store").build();}
     @POST @Path("invocations") @Consumes("application/json") @RolesAllowed("toolgate-relay-gateway")
     public Response submit(String document){return reply(operations.submit(gateway(),body(document)));}
     @POST @Path("invocations/cancel") @Consumes("application/json") @RolesAllowed("toolgate-relay-gateway")
@@ -56,27 +64,76 @@ public class EnterpriseOperationResource {
     public Response relay(String document){return reply(packages.relay(gateway(),PackageResource.large(document)));}
     @GET @Path("dispatches/{id}") @RolesAllowed("toolgate-relay-gateway")
     public Response relayed(@PathParam("id")String id){return reply(packages.relayed(gateway(),id));}
+    @GET @Path("operations/evidence") @io.quarkus.security.Authenticated
+    public Response evidence(@QueryParam("after")String after,@QueryParam("limit")@DefaultValue("50")int limit){return reply(operations.evidenceExport(actors.human(),after,limit));}
     @GET @Path("invocations") @io.quarkus.security.Authenticated
     public Response invocations(@QueryParam("after")String after,@QueryParam("limit")@DefaultValue("50")int limit){return reply(operations.page(actors.human(),after,limit));}
     @POST @Path("invocations/{id}/reconciliation") @Consumes("application/json") @io.quarkus.security.Authenticated
     public Response propose(@PathParam("id")String id,@HeaderParam("Idempotency-Key")String key,String document){return reply(operations.proposeReconciliation(actors.human(),id,body(document),key));}
+    @POST @Path("invocations/{id}/effects/{effect}/lookup") @io.quarkus.security.Authenticated
+    public Response lookupEffect(@PathParam("id")String id,@PathParam("effect")String effect){
+        return reply(new TargetLookups(store,codec,operations,vault::service,targetStatus).lookup(actors.human(),id,effect));
+    }
     @GET @Path("reconciliations/{id}") @io.quarkus.security.Authenticated
     public Response reconciliation(@PathParam("id")String id){return reply(operations.reconciliation(actors.human(),id));}
     @POST @Path("reconciliations/{id}/decision") @Consumes("application/json") @io.quarkus.security.Authenticated
     public Response reconcile(@PathParam("id")String id,String document){return reply(operations.reconcile(actors.human(),id,body(document)));}
+    @POST @Path("invocations/{id}/status") @Consumes("application/json") @RolesAllowed("toolgate-relay-gateway")
+    public Response callerStatus(@PathParam("id")String id,String document){return reply(operations.readFromGateway(gateway(),id,body(document)));}
+    @POST @Path("invocations/{id}/history") @Consumes("application/json") @RolesAllowed("toolgate-relay-gateway")
+    public Response callerHistory(@PathParam("id")String id,@QueryParam("cursor")String cursor,
+            @QueryParam("limit")@DefaultValue("50")int limit,String document){
+        return reply(operations.historyFromGateway(gateway(),id,body(document),cursor,limit));
+    }
+    @GET @Path("invocations/{id}/history") @io.quarkus.security.Authenticated
+    public Response history(@PathParam("id")String id,@QueryParam("cursor")String cursor,
+            @QueryParam("limit")@DefaultValue("50")int limit){return reply(operations.history(reader(),id,cursor,limit));}
     @GET @Path("invocations/{id}") @io.quarkus.security.Authenticated
     public Response invocation(@PathParam("id")String id){return reply(operations.get(reader(),id));}
+    @GET @Path("invocations/{id}/effect-consent") @io.quarkus.security.Authenticated
+    public Response effectConsent(@PathParam("id")String id){return reply(operations.effectConsent(actors.human(),id));}
+    @POST @Path("invocations/{id}/effect-consent/approve") @Consumes("application/json") @io.quarkus.security.Authenticated
+    public Response approveEffectConsent(@PathParam("id")String id,String document){return reply(operations.decideEffectConsent(actors.human(),id,body(document),false));}
+    @POST @Path("invocations/{id}/effect-consent/revoke") @Consumes("application/json") @io.quarkus.security.Authenticated
+    public Response revokeEffectConsent(@PathParam("id")String id,String document){return reply(operations.decideEffectConsent(actors.human(),id,body(document),true));}
     @POST @Path("invocations/{id}/cancel") @io.quarkus.security.Authenticated
     public Response cancel(@PathParam("id")String id,@HeaderParam("If-Match")String etag){if(etag==null||!etag.matches("\"[1-9][0-9]{0,15}\""))throw Failure.validation();long revision=Long.parseLong(etag.substring(1,etag.length()-1));if(revision>9007199254740991L)throw Failure.validation();return reply(operations.cancel(actors.human(),id,revision));}
     @POST @Path("permits/consume") @Consumes("application/json") @PermitAll
     public Response consume(String document){var certificate=peer();java.util.function.Function<Store.Session,String> device=tx->endpoints.authenticate(tx,certificate,System.currentTimeMillis()).deviceId();
-        return reply(v2(document,"toolDescriptorDigest")?operations.consumeInvocation(tenant(),device,document):operations.consume(tenant(),device,body(document)));}
+        return reply(operations.consumeInvocation(tenant(),device,body(document)));}
+    @POST @Path("native-permits/consume") @Consumes("application/json") @PermitAll
+    public Response consumeNative(String document){var certificate=peer();return reply(operations.consume(tenant(),
+        tx->endpoints.authenticate(tx,certificate,System.currentTimeMillis()).deviceId(),body(document)));}
+    @POST @Path("invocations/{id}/heartbeat") @Consumes("application/json") @PermitAll
+    public Response heartbeat(@PathParam("id")String id,String document){var certificate=peer();return reply(operations.heartbeat(tenant(),tx->endpoints.authenticate(tx,certificate,System.currentTimeMillis()).deviceId(),id,body(document)));}
+    @POST @Path("effects/authorize") @Consumes("application/json") @PermitAll
+    public Response authorizeEffect(String document){
+        var certificate=peer();
+        if(document==null||document.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>2*1024*1024)throw Failure.validation();
+        return reply(new EffectGrants(store,codec,operations).issue(tenant(),
+            tx->endpoints.authenticate(tx,certificate,System.currentTimeMillis()).deviceId(),executorKey(certificate),document));
+    }
+    private String executorKey(java.security.cert.X509Certificate certificate){
+        try{return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(certificate.getPublicKey().getEncoded()));}
+        catch(java.security.GeneralSecurityException invalid){throw ManagementAccess.denied();}
+    }
+    @POST @Path("effects/sending") @Consumes("application/json") @PermitAll
+    public Response sendingEffect(String document){
+        var certificate=peer();return reply(new EffectGrants(store,codec,operations).sending(tenant(),
+            tx->endpoints.authenticate(tx,certificate,System.currentTimeMillis()).deviceId(),body(document)));
+    }
     @POST @Path("effects/report") @Consumes("application/json") @PermitAll
     public Response report(@HeaderParam("Toolgate-Fencing-Token")String fencingToken,String document){var certificate=peer();java.util.function.Function<Store.Session,String> device=tx->endpoints.authenticate(tx,certificate,System.currentTimeMillis()).deviceId();
         return reply(v2(document,"fencingToken")?operations.reportInvocation(tenant(),device,document,fencingToken==null?"":fencingToken):operations.report(tenant(),device,body(document)));}
     @GET @Path("invocations/{id}/device-outcome") @PermitAll
     public Response deviceOutcome(@PathParam("id")String id){var certificate=peer();return reply(operations.deviceOutcome(tenant(),tx->endpoints.authenticate(tx,certificate,System.currentTimeMillis()).deviceId(),id));}
     /** Run-response frames from the executor that admitted the invocation; the device certificate and fencing token bind them. */
+    /** DETAILED Insights spans from the executor the invocation was placed on, with its device certificate. */
+    @POST @Path("invocations/{id}/insights/spans") @Consumes("application/json") @PermitAll
+    public Response invocationSpans(@PathParam("id")String id,String document){var certificate=peer();var batch=codec.model(body(document),io.ololabs.toolgate.contracts.v2.InsightsSpanBatch.class);
+        return Response.ok(codec.json(insights.ingestSpans(tenant(),tx->{String device=endpoints.authenticate(tx,certificate,System.currentTimeMillis()).deviceId();
+            return new InsightsService.SpanSender(tx.packages().toolHost(device)!=null?io.ololabs.toolgate.contracts.v2.InsightsSpanSource.TOOL_HOST:io.ololabs.toolgate.contracts.v2.InsightsSpanSource.CLIENT,device);},
+            Ids.valid(id),batch,System.currentTimeMillis()))).header("Cache-Control","no-store").build();}
     @POST @Path("invocations/{id}/events") @Consumes("application/json") @PermitAll
     public Response events(@PathParam("id")String id,String document){var certificate=peer();return reply(new RunEvents(store,codec,operations).ingest(tenant(),tx->endpoints.authenticate(tx,certificate,System.currentTimeMillis()).deviceId(),id,body(document)));}
     /** Authorized cursor replay of an invocation's retained run-response events. */

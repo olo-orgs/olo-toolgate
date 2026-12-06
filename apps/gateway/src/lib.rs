@@ -7,12 +7,14 @@ pub mod config;
 mod diagnostics;
 pub mod discovery;
 pub mod http;
+pub mod insights;
 pub mod limits;
 mod mcp;
 pub mod relay;
 pub mod server;
 pub mod tenancy;
 pub mod toolhost;
+mod toolhost_tls;
 pub mod user_credential;
 pub mod validation;
 

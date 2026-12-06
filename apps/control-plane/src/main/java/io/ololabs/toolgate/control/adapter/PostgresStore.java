@@ -28,6 +28,10 @@ public class PostgresStore implements Store {
     private volatile boolean adapterKnown, localDatabase;
     private boolean ownsDataSource;
     private TenantAdmission admission=new TenantAdmission(0,8);
+    /** ADR 031: whether ledger transitions write Insights facts. Deployment-wide; NONE writes nothing. */
+    private volatile io.ololabs.toolgate.contracts.v2.InsightsMode insights=io.ololabs.toolgate.contracts.v2.InsightsMode.NONE;
+    public io.ololabs.toolgate.contracts.v2.InsightsMode insightsMode(){return insights;}
+    public void insightsMode(io.ololabs.toolgate.contracts.v2.InsightsMode mode){insights=java.util.Objects.requireNonNull(mode);}
     @Inject
     public PostgresStore(jakarta.enterprise.inject.Instance<AgroalDataSource> dataSource, ContractCodec codec, org.eclipse.microprofile.config.Config config) {
         this(config.getOptionalValue("toolgate.quickstart.enabled", Boolean.class).orElse(false)
@@ -38,6 +42,7 @@ public class PostgresStore implements Store {
         int cap=config.getOptionalValue("toolgate.capacity.database-concurrency",Integer.class).orElse(Math.max(1,Math.min(8,pool/2)));
         if(pool<2||cap<1||cap>=pool)throw new IllegalStateException("Tenant database concurrency must reserve connections for other tenants");
         admission=new TenantAdmission(0,cap);
+        insights=io.ololabs.toolgate.control.application.Insights.mode(config.getOptionalValue("toolgate.control.insights.mode",String.class).orElse("NONE"));
         ownsDataSource = config.getOptionalValue("toolgate.quickstart.enabled", Boolean.class).orElse(false)
             && !config.getOptionalValue("toolgate.quickstart.storage", String.class).orElse("sqlite").equals("postgresql");
     }
@@ -165,8 +170,17 @@ public class PostgresStore implements Store {
             try(var s=statement("INSERT INTO control_tenant_runtime_profiles(tenant_id,server_id,organization,control_url,gateway_url) VALUES(?,?,?,?,?)",profile.serverId(),profile.organization(),profile.controlUrl(),profile.gatewayUrl())){s.executeUpdate();}
             catch(SQLException failure){throw Failure.unavailable();}
         }
-        public io.ololabs.toolgate.control.application.EnterpriseStore enterprise() {return new PostgresEnterpriseStore(connection,tenant,codec);}
+        public io.ololabs.toolgate.control.application.KillStore kills(){return new JdbcKillStore(connection,tenant,codec);}
+        public io.ololabs.toolgate.control.application.EffectStore effects(){return new JdbcEffectStore(connection,tenant);}
+        public io.ololabs.toolgate.control.application.EffectConsentStore effectConsents(){return new JdbcEffectConsentStore(connection,tenant,codec);}
+        public io.ololabs.toolgate.control.application.EnterpriseStore enterprise() {return new PostgresEnterpriseStore(connection,tenant,codec,insights);}
+        public io.ololabs.toolgate.control.application.NativeFileStore nativeFiles(){return new JdbcNativeFiles(connection,tenant,codec);}
+        public io.ololabs.toolgate.control.application.InsightsStore insights() {return new JdbcInsightsStore(connection,tenant);}
         public io.ololabs.toolgate.control.application.FleetStore fleet() { return new PostgresFleetStore(connection, tenant); }
+        public io.ololabs.toolgate.control.application.TriggerStore triggers() { return new PostgresTriggerStore(connection, tenant); }
+        public io.ololabs.toolgate.control.application.WorkflowProfileStore workflowProfiles() { return new JdbcWorkflowProfileStore(connection, tenant); }
+        public io.ololabs.toolgate.control.application.WorkflowRunStore workflowRuns() { return new JdbcWorkflowRunStore(connection, tenant); }
+        public io.ololabs.toolgate.control.application.ApplicationEventStore applicationEvents() { return new JdbcApplicationEventStore(connection, tenant); }
         public io.ololabs.toolgate.control.application.BuilderStore builder() { return new PostgresBuilderStore(connection, tenant); }
         public io.ololabs.toolgate.control.application.RunEventStore runEvents() { return new JdbcRunEventStore(connection, tenant); }
         private EnrollmentRecord enrollmentRows(java.sql.PreparedStatement statement) throws SQLException {
@@ -499,9 +513,66 @@ public class PostgresStore implements Store {
             } catch (SQLException e) { throw Failure.unavailable(); }
         }
         public void audit(String actor, String operation, String target, long revision, String requestId, String digest, String evidence) {
-            try (var statement = statement("INSERT INTO control_audit (tenant_id,actor_id,operation,target,revision,request_id,request_digest,evidence) VALUES (?,?,?,?,?,?,?,?)",
-                actor, operation, target, revision, requestId, digest, evidence)) { statement.executeUpdate(); }
+            try {
+                boolean local = SqliteState.local(connection);
+                // ADR 061: serialize this tenant's appends across replicas before reading the head.
+                // SQLite writers already hold the database's single IMMEDIATE write reservation.
+                if (!local) try (var statement = statement("SELECT pg_advisory_xact_lock(hashtextextended(?::text||'/audit-chain',0))")) { statement.execute(); }
+                var head = auditHead();
+                long now = System.currentTimeMillis(); long index = head.chainIndex() + 1;
+                String row = io.ololabs.toolgate.control.application.AuditChain.digest(tenant, index, head.digest(), actor, operation, target, revision, requestId, digest, evidence, now);
+                Object occurred = local ? io.ololabs.toolgate.control.application.AuditChain.sqliteTime(now)
+                    : java.time.OffsetDateTime.ofInstant(java.time.Instant.ofEpochMilli(now), java.time.ZoneOffset.UTC);
+                try (var statement = statement("INSERT INTO control_audit (tenant_id,chain_index,previous_digest,actor_id,operation,target,revision,request_id,request_digest,evidence,occurred_at,row_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    index, head.digest(), actor, operation, target, revision, requestId, digest, evidence, occurred, row)) { statement.executeUpdate(); }
+            } catch (SQLException e) { throw Failure.unavailable(); }
+        }
+        public io.ololabs.toolgate.control.application.AuditChain.Head auditHead() {
+            try (var statement = statement("SELECT chain_index,row_digest FROM control_audit WHERE tenant_id=? ORDER BY chain_index DESC LIMIT 1"); var rows = statement.executeQuery()) {
+                return rows.next() ? new io.ololabs.toolgate.control.application.AuditChain.Head(rows.getLong(1), rows.getString(2))
+                    : io.ololabs.toolgate.control.application.AuditChain.Head.EMPTY;
+            } catch (SQLException e) { throw Failure.unavailable(); }
+        }
+        public io.ololabs.toolgate.control.application.AuditAnchoring.Recorded latestAuditAnchor() {
+            try (var statement = statement("SELECT chain_index,head_digest,key_id,issued_at_unix_ms,document,signature,sink,location,content_sha256 FROM control_audit_anchors WHERE tenant_id=? ORDER BY chain_index DESC LIMIT 1");
+                 var rows = statement.executeQuery()) {
+                return rows.next() ? new io.ololabs.toolgate.control.application.AuditAnchoring.Recorded(rows.getLong(1), rows.getString(2), rows.getString(3),
+                    rows.getLong(4), rows.getString(5), rows.getString(6), rows.getString(7), rows.getString(8), rows.getString(9)) : null;
+            } catch (SQLException e) { throw Failure.unavailable(); }
+        }
+        public void recordAuditAnchor(io.ololabs.toolgate.control.application.AuditAnchoring.Recorded a) {
+            try (var statement = statement("INSERT INTO control_audit_anchors(tenant_id,chain_index,head_digest,key_id,issued_at_unix_ms,document,signature,sink,location,content_sha256) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                a.chainIndex(), a.headDigest(), a.keyId(), a.issuedAtUnixMs(), a.document(), a.signature(), a.sink(), a.location(), a.contentSha256())) { statement.executeUpdate(); }
             catch (SQLException e) { throw Failure.unavailable(); }
+        }
+        public java.util.List<io.ololabs.toolgate.control.application.AuditChain.Entry> auditChain(long afterIndex, int limit) {
+            if (afterIndex < 0 || limit < 1 || limit > 10000) throw Failure.validation();
+            try (var statement = statement("SELECT sequence,tenant_id,chain_index,previous_digest,actor_id,operation,target,revision,request_id,request_digest,evidence,occurred_at,row_digest FROM control_audit WHERE tenant_id=? AND chain_index>? ORDER BY chain_index LIMIT ?", afterIndex, limit);
+                 var rows = statement.executeQuery()) {
+                boolean local = SqliteState.local(connection);
+                var entries = new java.util.ArrayList<io.ololabs.toolgate.control.application.AuditChain.Entry>();
+                while (rows.next()) {
+                    long occurred = local ? io.ololabs.toolgate.control.application.AuditChain.sqliteMillis(rows.getString(12))
+                        : io.ololabs.toolgate.control.application.AuditChain.instantMillis(rows.getObject(12, java.time.OffsetDateTime.class).toInstant());
+                    entries.add(new io.ololabs.toolgate.control.application.AuditChain.Entry(rows.getLong(1), rows.getString(2), rows.getLong(3), rows.getString(4),
+                        rows.getString(5), rows.getString(6), rows.getString(7), rows.getLong(8), rows.getString(9), rows.getString(10), rows.getString(11), occurred, rows.getString(13)));
+                }
+                return java.util.List.copyOf(entries);
+            } catch (SQLException e) { throw Failure.unavailable(); }
+        }
+        public java.util.List<io.ololabs.toolgate.contracts.v2.WorkflowRunProgressEvent> workflowProgress(String runId,long after,int limit) {
+            try(var query=statement("SELECT sequence,occurred_at,operation,evidence FROM control_audit WHERE tenant_id=? AND target=? AND sequence>? AND operation IN ('WORKFLOW_PROGRESS_CONTROL','WORKFLOW_PROGRESS_RUNTIME') ORDER BY sequence LIMIT ?",
+                    "workflow-run:"+runId,after,limit);var rows=query.executeQuery()) {
+                var result=new java.util.ArrayList<io.ololabs.toolgate.contracts.v2.WorkflowRunProgressEvent>();
+                while(rows.next()) {
+                    var evidence=(com.fasterxml.jackson.databind.JsonNode)codec.value(rows.getString(4));
+                    String timestamp=SqliteState.local(connection)?rows.getString(2):rows.getObject(2,java.time.OffsetDateTime.class).toInstant().toString();
+                    result.add(new io.ololabs.toolgate.contracts.v2.WorkflowRunProgressEvent(rows.getLong(1),timestamp,
+                        io.ololabs.toolgate.contracts.v2.WorkflowProgressSource.valueOf(rows.getString(3).endsWith("CONTROL")?"CONTROL":"RUNTIME"),
+                        evidence.path("kind").asText(),evidence.path("nodeId").asText(null),evidence.path("subjectId").asText(null),evidence.path("toolRef").asText(null)));
+                }
+                return java.util.List.copyOf(result);
+            }catch(SQLException unavailable){throw Failure.unavailable();}
         }
         public String auditPage(long after, int limit) {
             try (var statement = statement("SELECT sequence,actor_id,operation,target,revision,request_id,request_digest,occurred_at,evidence FROM control_audit WHERE tenant_id=? AND sequence>? ORDER BY sequence LIMIT ?", after, limit + 1);
@@ -514,7 +585,11 @@ public class PostgresStore implements Store {
                         "target", rows.getString(4), "revision", rows.getLong(5), "requestId", rows.getString(6), "requestDigest", rows.getString(7),
                         "occurredAt", SqliteState.local(connection) ? rows.getString(8) : rows.getObject(8, java.time.OffsetDateTime.class).toInstant().toString()));
                     String evidence = rows.getString(9);
-                    if (evidence != null) item.put("evidence", codec.value(evidence));
+                    if (evidence != null) {
+                        String field = "TRIGGER_ASSIGNMENT_ACTION".equals(rows.getString(3))
+                                ? "triggerLifecycleEvidence" : "evidence";
+                        item.put(field, codec.value(evidence));
+                    }
                     items.add(item);
                 }
                 return codec.json(more ? Map.of("items", items, "nextCursor", Long.toString(sequence)) : Map.of("items", items));

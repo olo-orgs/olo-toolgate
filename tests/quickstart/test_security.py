@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real local identity primitives and offline custody/integrity tests; run in Linux image."""
 import importlib.util
+import base64
 import http.cookiejar
+import io
 import json
 import os
 from pathlib import Path
@@ -33,6 +35,42 @@ class SecurityTests(unittest.TestCase):
             binding={'id':'installed-admin','name':'Reviewed test identity','enabled':True,'revision':1,'userId':'admin','issuer':quickstart.ISSUER,'subject':'admin','sessionEpoch':1,'firstSeenUnixMs':1,'lastAttemptUnixMs':1,'attemptCount':1,'registrationReason':'REVIEWED_INSTALLATION','sessionsValidAfterUnixMs':0}
             db.execute('INSERT INTO control_records VALUES(?,?,?,?,?)',(quickstart.TENANT,'IDENTITY_BINDING','installed-admin',1,json.dumps(binding)))
     def tearDown(self):self.temp.cleanup()
+    def test_runtime_credential_api_requires_live_super_admin_and_never_changes_password(self):
+        password='runtime-Provisioning-Password-2026'
+        record=quickstart.password_record(password,True)
+        quickstart.atomic(quickstart.DATA/'identity.json',json.dumps(record))
+        token=self.identity.authenticate(password)
+        before=(quickstart.DATA/'identity.json').read_bytes()
+        ready=threading.Event();ready.set()
+        server=quickstart.BoundedServer(('127.0.0.1',0),quickstart.Handler,ready)
+        thread=threading.Thread(target=server.serve_forever);thread.start()
+        endpoint='http://127.0.0.1:'+str(server.server_port)+'/api/quickstart/v1/runtime-credential'
+        def issue():
+            request=urllib.request.Request(endpoint,b'{}',{'Content-Type':'application/json','Authorization':'Bearer '+token})
+            with urllib.request.urlopen(request) as response:return json.load(response)
+        try:
+            with patch.dict(os.environ,{'TOOLGATE_QUICKSTART_WORKFLOW_STACK':'true'},clear=True):
+                with patch.object(quickstart,'control',return_value={'role':'BASIC'}):
+                    with self.assertRaises(urllib.error.HTTPError) as denied:issue()
+                    self.assertIn(denied.exception.code,(401,403))
+                with patch.object(quickstart,'control',return_value={'role':'SUPER_ADMIN'}):
+                    for lifetime in (604800,3600):
+                        with self.subTest(lifetime=lifetime):
+                            settings={} if lifetime==604800 else {'TOOLGATE_RUNTIME_CREDENTIAL_TTL_SECONDS':str(lifetime)}
+                            with patch.dict(os.environ,settings):value=issue()
+                            self.assertEqual(quickstart.TENANT,value['tenantId'])
+                            body=value['accessToken'].split('.')[1]
+                            claims=json.loads(base64.urlsafe_b64decode(body+'='*(-len(body)%4)))
+                            self.assertEqual(['toolgate-workflow-runtime'],claims['groups'])
+                            self.assertNotIn('user_id',claims);self.assertEqual('langgraph-service',claims['sub'])
+                            self.assertEqual(lifetime,claims['exp']-claims['iat'])
+                            self.assertEqual(claims['exp']*1000,value['expiresAtUnixMs'])
+                            with self.assertRaises(PermissionError):quickstart.session('Bearer '+value['accessToken'])
+                    admin=quickstart.session('Bearer '+token)
+                    self.assertEqual(900,admin['exp']-admin['iat'])
+            self.assertEqual(before,(quickstart.DATA/'identity.json').read_bytes())
+        finally:server.shutdown();thread.join();server.server_close()
+
     def test_tenant_uuid_persists_and_unsupported_state_is_rejected(self):
         import uuid
         current=quickstart.tenant_identity()
@@ -129,7 +167,7 @@ class SecurityTests(unittest.TestCase):
             with self.assertRaises(ValueError):quickstart.tenant_certificates('10000000-0000-4000-8000-000000000001')
 
     def test_password_policy_rotation_signature_and_stale_generation(self):
-        for password in ('','short','a'*32,'abc def ghi jkl mno','é'*32,123):
+        for password in ('','short','a'*32,'abc def ghi jkl mno','Ã©'*32,123):
             self.assertFalse(quickstart.password_valid(password))
         bootstrap='initial-Strong-Password-2026'
         quickstart.atomic(quickstart.DATA/'identity.json',json.dumps(quickstart.password_record(bootstrap)))
@@ -180,6 +218,45 @@ class SecurityTests(unittest.TestCase):
             finally:server.shutdown();thread.join();server.server_close()
         with patch.dict(os.environ,{'TOOLGATE_DISABLE_ADMIN_PASSWORD':'yes'}):
             with self.assertRaises(ValueError):quickstart.password_disabled()
+    def test_trigger_assignment_patch_forwards_precondition_and_requires_session(self):
+        path = '/api/control/v1/triggers/assignments/inbox'
+        body = b'{"spec":{"packageVersion":"0.1.1"}}'
+        ready = threading.Event()
+        server = quickstart.BoundedServer(('127.0.0.1', 0), quickstart.Handler, ready)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}{path}'
+            with patch.object(quickstart, 'session', side_effect=PermissionError):
+                with self.assertRaises(urllib.error.HTTPError) as denied:
+                    urllib.request.urlopen(urllib.request.Request(url, body, method='PATCH'))
+                self.assertEqual(denied.exception.code, 401)
+            headers = {'Authorization': 'Bearer test-session', 'If-Match': '"3"',
+                       'Content-Type': 'application/merge-patch+json'}
+            with patch.object(quickstart, 'session') as session, \
+                 patch.object(quickstart.ssl, 'create_default_context'), \
+                 patch.object(quickstart.http.client, 'HTTPSConnection') as connection:
+                client = connection.return_value
+                response = client.getresponse.return_value
+                response.status = 200
+                response.read.return_value = b'{}'
+                response.getheader.return_value = 'application/json'
+                response.getheaders.return_value = [('ETag', '"4"')]
+                request = quickstart.Handler.__new__(quickstart.Handler)
+                request.command = 'PATCH'
+                request.path = path
+                request.headers = {'Host': '127.0.0.1', 'Content-Length': str(len(body)), **headers}
+                request.rfile = io.BytesIO(body)
+                with patch.object(request, 'reply') as reply:
+                    request.do_PATCH()
+                    reply.assert_called_once_with(200, b'{}', 'application/json', {'ETag': '"4"'})
+                session.assert_called_once_with(headers['Authorization'])
+                client.request.assert_called_once_with('PATCH', path, body, headers)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
     def test_machine_identity_cannot_be_used_as_a_human_session(self):
         token=quickstart.jwt(['toolgate-relay-gateway'],'runtime',directory_bound=False)
         with self.assertRaises(PermissionError):quickstart.session('Bearer '+token)
@@ -272,3 +349,14 @@ class SecurityTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class OriginTargetTests(unittest.TestCase):
+    def test_origin_target_rejects_external_and_ambiguous_urls(self):
+        for target in ('https://evil.example/a', '//evil.example/a', '/a\\b', '/a\r\nHost: evil', '/a#fragment'):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                quickstart.origin_target(target)
+
+    def test_origin_target_preserves_local_query(self):
+        self.assertEqual(quickstart.origin_target('/api/control/v1/devices?limit=2'), '/api/control/v1/devices?limit=2')
+

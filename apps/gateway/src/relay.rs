@@ -18,6 +18,56 @@ use std::{
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 use tokio::io::AsyncReadExt;
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowModel {
+    pub origin: String,
+    pub model_id: String,
+    pub credential: String,
+    pub generation: olo_toolgate_contracts::v2::WorkflowModelGeneration,
+    pub deployment_id: String,
+    pub candidate_index: u8,
+    pub candidate_count: u8,
+    pub result_schema: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowTool {
+    pub context: RequestContext,
+    pub expires_at_unix_ms: u64,
+    pub read_only_tools: Vec<String>,
+}
+
+pub(crate) async fn read_workflow_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ErrorCode> {
+    if response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_none_or(|value| value.split(';').next() != Some("application/json"))
+        || response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+    {
+        return Err(ErrorCode::Validation);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ErrorCode::DependencyUnavailable)?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(ErrorCode::Validation);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelayConfig {
@@ -69,6 +119,22 @@ impl RelayConfig {
     }
 }
 pub trait RelayPort: Send + Sync {
+    fn workflow_tool<'a>(
+        &'a self,
+        _run: &'a str,
+        _step: &'a str,
+        _tool: Option<&'a str>,
+    ) -> PortFuture<'a, Result<WorkflowTool, ErrorCode>> {
+        Box::pin(async { Err(ErrorCode::DependencyUnavailable) })
+    }
+    fn workflow_model<'a>(
+        &'a self,
+        _run: &'a str,
+        _step: &'a str,
+        _candidate_index: u8,
+    ) -> PortFuture<'a, Result<WorkflowModel, ErrorCode>> {
+        Box::pin(async { Err(ErrorCode::DependencyUnavailable) })
+    }
     fn cancel<'a>(
         &'a self,
         _context: &'a RequestContext,
@@ -79,6 +145,21 @@ pub trait RelayPort: Send + Sync {
         &'a self,
         request: &'a EnterpriseInvocationRequest,
     ) -> PortFuture<'a, Result<EnterpriseInvocation, ErrorCode>>;
+    /// Authorized Control metadata; this never reserves or dispatches execution.
+    fn read_invocation<'a>(
+        &'a self,
+        _context: &'a RequestContext,
+    ) -> PortFuture<'a, Result<EnterpriseInvocation, ErrorCode>> {
+        Box::pin(async { Err(ErrorCode::DependencyUnavailable) })
+    }
+    fn operation_history<'a>(
+        &'a self,
+        _context: &'a RequestContext,
+        _cursor: Option<&'a str>,
+        _limit: u16,
+    ) -> PortFuture<'a, Result<EnterpriseOperationHistoryPage, ErrorCode>> {
+        Box::pin(async { Err(ErrorCode::DependencyUnavailable) })
+    }
     fn reserve<'a>(
         &'a self,
         request: &'a EnterpriseReservationRequest,
@@ -90,6 +171,20 @@ pub trait RelayPort: Send + Sync {
         _request: &'a PermitReservationRequest,
     ) -> PortFuture<'a, Result<SignedInvocationPermit, ErrorCode>> {
         Box::pin(async { Err(ErrorCode::Conflict) })
+    }
+    /// Sends one Operator Insights admission batch (ADR 031); best-effort, so the default refuses.
+    fn insights_admissions<'a>(
+        &'a self,
+        _batch: &'a olo_toolgate_contracts::v2::InsightsAdmissionBatch,
+    ) -> PortFuture<'a, Result<olo_toolgate_contracts::v2::InsightsAdmissionAck, ErrorCode>> {
+        Box::pin(async { Err(ErrorCode::DependencyUnavailable) })
+    }
+    /// Sends DETAILED Insights spans (ADR 031 §9); best-effort, so the default refuses.
+    fn insights_spans<'a>(
+        &'a self,
+        _batch: &'a olo_toolgate_contracts::v2::InsightsSpanBatch,
+    ) -> PortFuture<'a, Result<olo_toolgate_contracts::v2::InsightsSpanAck, ErrorCode>> {
+        Box::pin(async { Err(ErrorCode::DependencyUnavailable) })
     }
     /// Hands Control a permitted dispatch for a Tool Host that fetches its calls (pull mode).
     fn relay_dispatch<'a>(
@@ -156,6 +251,51 @@ impl HttpRelay {
             last_success: AtomicU64::new(0),
         })
     }
+    /// Current fixed-origin signed authority, never execution permission.
+    pub async fn revocations(
+        &self,
+    ) -> Result<(olo_toolgate_contracts::v2::KillTrustDocument, Vec<u8>), ErrorCode> {
+        let trust = self
+            .exchange::<(), olo_toolgate_contracts::v2::KillTrustDocument>(
+                "/api/control/v1/gateways/kills/keys",
+                None,
+                "KillTrustDocument",
+                131072,
+            )
+            .await?;
+        let push = self
+            .exchange::<(), olo_toolgate_contracts::v2::KillPush>(
+                "/api/control/v1/gateways/kills",
+                None,
+                "KillPush",
+                2 * 1024 * 1024,
+            )
+            .await?;
+        if trust.tenant_id != self.config.tenant_id {
+            return Err(ErrorCode::TenantMismatch);
+        }
+        Ok((
+            trust,
+            serde_json::to_vec(&push).map_err(|_| ErrorCode::Validation)?,
+        ))
+    }
+    pub async fn acknowledge_revocations(&self, epoch: u64) -> Result<(), ErrorCode> {
+        let ack = olo_toolgate_contracts::v2::KillAcknowledgement {
+            authorization_epoch: epoch,
+            delivery_path: olo_toolgate_contracts::v2::KillDeliveryPath::Poll,
+        };
+        let response: olo_toolgate_contracts::v2::KillAcknowledgement = self
+            .post(
+                "/api/control/v1/gateways/kills/acknowledgements",
+                &ack,
+                "KillAcknowledgement",
+            )
+            .await?;
+        if response != ack {
+            return Err(ErrorCode::Validation);
+        }
+        Ok(())
+    }
     async fn token(&self) -> Result<String, ErrorCode> {
         let file = tokio::fs::File::open(&self.config.token_path)
             .await
@@ -177,6 +317,33 @@ impl HttpRelay {
             return Err(ErrorCode::DependencyUnavailable);
         }
         Ok(token.to_owned())
+    }
+    async fn workflow_resolution<R: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: serde_json::Value,
+    ) -> Result<R, ErrorCode> {
+        let response = self
+            .client
+            .post(format!(
+                "{}/internal/v1/runtime/{path}",
+                self.config.url.trim_end_matches('/')
+            ))
+            .bearer_auth(self.token().await?)
+            .header("Toolgate-Tenant-ID", &self.config.tenant_id)
+            .header("Content-Type", "application/json")
+            .body(payload.to_string())
+            .send()
+            .await
+            .map_err(|_| ErrorCode::DependencyUnavailable)?;
+        match response.status().as_u16() {
+            200 => {}
+            401 | 403 => return Err(ErrorCode::Forbidden),
+            _ => return Err(ErrorCode::DependencyUnavailable),
+        }
+        let body = read_workflow_body(response, 16384).await?;
+        serde_json::from_value(strict_json(&body).map_err(|_| ErrorCode::Validation)?)
+            .map_err(|_| ErrorCode::Validation)
     }
     async fn post<T: Serialize, R: serde::de::DeserializeOwned>(
         &self,
@@ -267,6 +434,29 @@ impl HttpRelay {
         {
             return Err(ErrorCode::Validation);
         }
+        let catalog_epoch = if path == "/api/control/v1/mcp/catalog" {
+            if response
+                .headers()
+                .get_all("Toolgate-Authorization-Epoch")
+                .iter()
+                .count()
+                != 1
+            {
+                return Err(ErrorCode::Validation);
+            }
+            let text = response
+                .headers()
+                .get("Toolgate-Authorization-Epoch")
+                .and_then(|value| value.to_str().ok())
+                .ok_or(ErrorCode::Validation)?;
+            let epoch = text.parse::<u64>().map_err(|_| ErrorCode::Validation)?;
+            if epoch > 9_007_199_254_740_991 || epoch.to_string() != text {
+                return Err(ErrorCode::Validation);
+            }
+            Some(epoch)
+        } else {
+            None
+        };
         let mut bytes = vec![];
         while let Some(chunk) = response
             .chunk()
@@ -290,6 +480,20 @@ impl HttpRelay {
             crate::diagnostics::summary(&value),
         );
         let decoded = serde_json::from_value(value).map_err(|_| ErrorCode::Validation)?;
+        if let Some(epoch) = catalog_epoch {
+            // Acknowledge only after validating the current catalog.
+            let acknowledgement = olo_toolgate_contracts::v2::KillAcknowledgement {
+                authorization_epoch: epoch,
+                delivery_path: olo_toolgate_contracts::v2::KillDeliveryPath::Poll,
+            };
+            let _: Result<olo_toolgate_contracts::v2::KillAcknowledgement, ErrorCode> =
+                Box::pin(self.post(
+                    "/api/control/v1/gateways/kills/acknowledgements",
+                    &acknowledgement,
+                    "KillAcknowledgement",
+                ))
+                .await;
+        }
         self.last_success.store(
             crate::unix_ms().ok_or(ErrorCode::DependencyUnavailable)?,
             Ordering::Release,
@@ -298,6 +502,28 @@ impl HttpRelay {
     }
 }
 impl RelayPort for HttpRelay {
+    fn workflow_tool<'a>(
+        &'a self,
+        run: &'a str,
+        step: &'a str,
+        tool: Option<&'a str>,
+    ) -> PortFuture<'a, Result<WorkflowTool, ErrorCode>> {
+        Box::pin(self.workflow_resolution(
+            "tool:resolve",
+            serde_json::json!({"runId": run, "stepToken": step, "toolId": tool}),
+        ))
+    }
+    fn workflow_model<'a>(
+        &'a self,
+        run: &'a str,
+        step: &'a str,
+        candidate_index: u8,
+    ) -> PortFuture<'a, Result<WorkflowModel, ErrorCode>> {
+        Box::pin(self.workflow_resolution(
+            "model:resolve",
+            serde_json::json!({"runId": run, "stepToken": step, "candidateIndex": candidate_index}),
+        ))
+    }
     fn cancel<'a>(
         &'a self,
         context: &'a RequestContext,
@@ -318,6 +544,54 @@ impl RelayPort for HttpRelay {
             "EnterpriseInvocation",
         ))
     }
+    fn read_invocation<'a>(
+        &'a self,
+        context: &'a RequestContext,
+    ) -> PortFuture<'a, Result<EnterpriseInvocation, ErrorCode>> {
+        Box::pin(async move {
+            if !crate::http::valid_operation_id(&context.request_id) {
+                return Err(ErrorCode::Validation);
+            }
+            self.exchange(
+                &format!(
+                    "/api/control/v1/access/invocations/{}/status",
+                    context.request_id
+                ),
+                Some(context),
+                "EnterpriseInvocation",
+                Self::MAX_DISPATCH_STATUS,
+            )
+            .await
+        })
+    }
+    fn operation_history<'a>(
+        &'a self,
+        context: &'a RequestContext,
+        cursor: Option<&'a str>,
+        limit: u16,
+    ) -> PortFuture<'a, Result<EnterpriseOperationHistoryPage, ErrorCode>> {
+        Box::pin(async move {
+            if !crate::http::valid_operation_id(&context.request_id)
+                || !(1..=100).contains(&limit)
+                || cursor.is_some_and(|value| !crate::http::valid_history_cursor(value))
+            {
+                return Err(ErrorCode::Validation);
+            }
+            let suffix = cursor
+                .map(|value| format!("&cursor={value}"))
+                .unwrap_or_default();
+            self.exchange(
+                &format!(
+                    "/api/control/v1/access/invocations/{}/history?limit={limit}{suffix}",
+                    context.request_id
+                ),
+                Some(context),
+                "EnterpriseOperationHistoryPage",
+                Self::MAX_DISPATCH_STATUS,
+            )
+            .await
+        })
+    }
     fn reserve<'a>(
         &'a self,
         request: &'a EnterpriseReservationRequest,
@@ -336,6 +610,26 @@ impl RelayPort for HttpRelay {
             "/api/control/v1/access/invocations/reserve",
             request,
             "SignedInvocationPermit",
+        ))
+    }
+    fn insights_admissions<'a>(
+        &'a self,
+        batch: &'a olo_toolgate_contracts::v2::InsightsAdmissionBatch,
+    ) -> PortFuture<'a, Result<olo_toolgate_contracts::v2::InsightsAdmissionAck, ErrorCode>> {
+        Box::pin(self.post(
+            "/api/control/v1/access/insights/admissions",
+            batch,
+            "InsightsAdmissionAck",
+        ))
+    }
+    fn insights_spans<'a>(
+        &'a self,
+        batch: &'a olo_toolgate_contracts::v2::InsightsSpanBatch,
+    ) -> PortFuture<'a, Result<olo_toolgate_contracts::v2::InsightsSpanAck, ErrorCode>> {
+        Box::pin(self.post(
+            "/api/control/v1/access/insights/spans",
+            batch,
+            "InsightsSpanAck",
         ))
     }
     fn relay_dispatch<'a>(

@@ -15,18 +15,22 @@ pub mod identity;
 pub mod install;
 pub mod ipc;
 mod json;
+mod lease;
 
 pub mod authorization_profile;
 pub mod platform;
 pub mod power;
 mod rejection;
 mod remote;
+mod revocation;
 pub mod runtime;
 pub mod service;
 mod socket;
 pub mod storage;
 pub mod tool_gateway;
+pub mod trace;
 pub mod transport;
+pub mod triggers;
 
 /// Fixed, redacted failures; underlying TLS/key/OS error strings never cross IPC or logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

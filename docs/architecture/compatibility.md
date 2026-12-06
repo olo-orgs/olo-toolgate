@@ -1,33 +1,32 @@
-# Compatibility and upgrades
+# Current contracts and fresh schemas
 
-Use the root `VERSION` for product artifacts and `packages/contracts/VERSION`
-for the generated contract set. Deploy matching Gateway, Control, console,
-Quickstart and managed-client artifacts for the intended release. The group-only
-enterprise cutover is a breaking development-version change: old individual ACL
-writers and the old Gateway evaluator are not compatibility fallbacks.
+Deploy matching current Control, Gateway, Tool Host, console, Quickstart, client,
+SDK and contract artifacts. There is no mixed-version fallback, legacy runtime
+adapter, database migration, upgrade/backfill or format-conversion path.
 
-## Check before upgrading
+## Initialize storage
 
-- Read [release notes](../../RELEASE-NOTES.md) and [Control upgrades](../control-plane/upgrades.md).
-- Verify supported package format, descriptor generation, runtime and OS/architecture
-  for each assigned tool. Unknown or unsupported contracts fail closed.
-- Preserve identity/custody, spent nonces, audit and retired IDs. Database schema
-  history is not reversed by a Helm rollback; use reviewed isolated recovery.
-- Validate both SQLite and PostgreSQL migrations when changing persistence.
-- Keep generated bindings and canonical schemas in sync through the
-  [schema workflow](../development/schema-workflow.md).
+Start PostgreSQL with an empty database or Quickstart with empty storage.
+PostgreSQL initializes the current V1 schema and validates its checksum.
+SQLite atomically initializes its current schema and records identity/checksum.
+Unsupported stores, missing identity and mismatching checksums are rejected
+without conversion or deletion. Use separate initialization and runtime roles;
+runtime credentials must not mutate schema or immutable evidence.
 
-The [MCP version decision](../adr/018-mcp-versions-legacy-adapter.md) includes an
-amendment withdrawing the legacy adapter. Follow the current decision rather
-than assuming older protocol support from an earlier plan.
+Recovery within the current schema, durable journals and late evidence remain
+required. They do not imply support for historical formats. Application rollback
+does not rewind authority epochs, spent nonces, identity or database history.
+Use [reviewed recovery](../enterprise-access-control/operations.md), not an old
+database or evaluator copied over a running installation.
 
-Use [SDK compatibility evidence](../../tool-sdk/spec/sdk-compat/README.md),
-[package deployment](../client/package-deployment.md) and
-[installer limitations](../client/installers.md) for their respective support
-boundaries. Recorded conformance is tied to its pinned versions and does not
-establish a blanket N/N-1 or all-platform support promise.
+## Prepare a deployment
 
-Closed schemas can reject additive fields or enum values. Review accepted inputs
-and security meaning when assigning a contract version; a breaking change needs
-an explicit migration/version decision. Preserve frozen compatibility fixtures
-instead of rewriting them to hide a breaking change.
+Pin matching reviewed images/artifacts, validate credentials/custody and render
+deployment configuration. Check readiness, authenticated discovery, one permitted
+effect and one denied/revoked effect in the intended topology. An authority outage
+must not create offline permission. See [production setup](../deployment/production.md).
+
+Immutable protocol/compatibility fixtures are verification evidence consumed by
+tooling; they are not an advertised runtime compatibility or migration window.
+The [canonical contracts](../../packages/contracts/README.md) and current
+[schema workflow](../development/schema-workflow.md) define source ownership.

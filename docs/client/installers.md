@@ -25,9 +25,9 @@ Installer downloads use stable names, such as
 download API resolves that name to the current validated installer and sends
 `Cache-Control: no-store`. Versioned prerelease files also use `no-store`, because
 development builds can reuse the same filenames. Versioned final-release files
-use `public, max-age=31536000, immutable`. Manifest endpoints use `no-store`;
-every artifact is verified against its manifest checksum. GitHub releases also
-include these stable installer names.
+use `public, max-age=31536000, immutable` on successful downloads. Manifests and
+failed download responses use `no-store`. Every artifact is verified against its
+manifest checksum. GitHub releases also include these stable installer names.
 In Connect, **Install Chrome extension and client** downloads the same Windows setup EXE, which
 contains the client, native bridge and unpacked Chrome extension. There is no
 separate ZIP download. Open chrome://extensions, enable Developer mode and choose
@@ -89,29 +89,6 @@ Setup 6.7.1 (`CLIENT_ISCC_PATH` can select its compiler); macOS uses osacompile 
 hdiutil; Linux uses Python standard libraries. Native CI builds all six target
 installers after service tests. The public bundle includes `installers.json` and
 per-installer checksums, and development releases reuse those exact artifacts.
-
-## Windows status, activity and licensing
-
-The tray **Show status** opens a live OLO-branded window. While a tool call, runtime
-preparation or builder test executes, it shows its tool/command name and elapsed
-time. A measured percentage is shown when supplied; commands without measured
-progress use an animated bar. When idle, it shows the last completed, failed or
-interrupted command. Health/catalog polling does not replace that command.
-
-The **Activity log** tab shows the latest 100 device events. The service persists
-these bounded records and last-command state in `activity.json` inside its
-protected state directory (`C:\ProgramData\OLO\ToolGate` on Windows). Events cover
-command start/completion/interruption, service lifecycle, connection transitions
-and check-in failures. Arguments, results, credentials and secrets are excluded.
-The tray reads activity through authenticated local IPC even while execution is
-busy; it does not read the protected file or acquire credentials. A service
-restart marks unfinished commands interrupted, never successful. This local
-rolling diagnostic history supplements the server authorization audit.
-
-**About OLO ToolGate** displays the version returned by the installed client,
-branding and license information. The interactive Windows installer displays the
-bundled Apache-2.0 license and requires acceptance before installation. Native
-installer silent mode retains the existing administrator automation behavior.
 
 ## Windows status, activity and licensing
 

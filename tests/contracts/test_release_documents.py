@@ -3,6 +3,7 @@
 """Verify release documents are reproducible and travel inside deliverables."""
 import io
 import json
+from contextlib import redirect_stderr, redirect_stdout
 import tarfile
 import tempfile
 import unittest
@@ -11,13 +12,43 @@ from pathlib import Path
 from unittest.mock import patch
 from tools.client import package
 from tools.contracts import version
+from tools.docs import check_links
 from tools.release import bundle
 
 
 class ReleaseDocumentsTests(unittest.TestCase):
+    def test_fresh_notes_links_resolve_from_root_and_every_contract_package(self):
+        notes=version.release_notes()
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            # Root-relative changelog links exist in the checkout but must also
+            # work after CI copies the same rendered notes into each package.
+            for relative in ('docs/security/zero-trust-boundaries.md','docs/development/how-to-release.md'):
+                target=root/relative
+                target.parent.mkdir(parents=True,exist_ok=True)
+                target.write_bytes((version.ROOT/relative).read_bytes())
+            files=[]
+            for relative in ('RELEASE-NOTES.md',*(f'packages/contracts/{language}/RELEASE-NOTES.md'
+                              for language in ('java','rust','typescript','php'))):
+                target=root/relative
+                target.parent.mkdir(parents=True,exist_ok=True)
+                target.write_text(notes,encoding='utf-8')
+                files.append(target)
+            errors=io.StringIO()
+            with patch.object(check_links,'ROOT',root),patch.object(check_links,'markdown_files',return_value=files), \
+                    redirect_stdout(io.StringIO()),redirect_stderr(errors):
+                result=check_links.main()
+            self.assertEqual(0,result,errors.getvalue())
+
     def test_notes_match_versions_and_changelog(self):
-        self.assertEqual(version.expected()[version.ROOT/'RELEASE-NOTES.md'].encode('utf-8'),
-                         (version.ROOT/'RELEASE-NOTES.md').read_bytes())
+        # Release notes are rendered only for release output; ordinary changes keep the tracked snapshot unchanged.
+        self.assertNotIn(version.ROOT/'RELEASE-NOTES.md', version.expected())
+        product=(version.ROOT/'VERSION').read_text(encoding='utf-8').strip()
+        contracts=(version.ROOT/'packages/contracts/VERSION').read_text(encoding='utf-8').strip()
+        notes=version.release_notes()
+        self.assertIn(f'# OLO ToolGate {product} release notes', notes)
+        self.assertIn(f'Contracts version: `{contracts}`.', notes)
+        self.assertTrue(notes.endswith((version.ROOT/'CHANGELOG.md').read_text(encoding='utf-8')))
         for language in ('java', 'rust', 'typescript', 'php'):
             self.assertEqual((version.ROOT/'RELEASE-NOTES.md').read_bytes(),
                 (version.ROOT/'packages/contracts'/language/'RELEASE-NOTES.md').read_bytes())
@@ -26,8 +57,10 @@ class ReleaseDocumentsTests(unittest.TestCase):
         raw=bundle.bundle_bytes()
         self.assertEqual(raw,bundle.bundle_bytes())
         with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
-            for name in ('LICENSE','NOTICE.md','RELEASE-NOTES.md'):
+            for name in ('LICENSE','NOTICE.md'):
                 self.assertEqual(archive.extractfile(name).read(),(bundle.ROOT/name).read_bytes())
+            # The bundle carries notes rendered for this release, not the tracked snapshot.
+            self.assertEqual(archive.extractfile('RELEASE-NOTES.md').read(),version.release_notes().encode('utf-8'))
 
     def test_native_archives_embed_documents_for_all_platforms(self):
         metadata={'packages':[{'id':'client','name':'olo-toolgate-client','version':'0.10.0-dev',
@@ -54,6 +87,10 @@ class ReleaseDocumentsTests(unittest.TestCase):
                     archive=zipfile.ZipFile(path) if path.suffix=='.zip' else tarfile.open(path)
                     with archive:
                         for name in ('LICENSE','NOTICE.md','RELEASE-NOTES.md',
-                                     'docs/client/local-runtimes.md','docs/client/installers.md'):
+                                     'docs/client/local-runtimes.md','docs/client/installers.md',
+                                     'docs/control-plane/device-registry.md','docs/architecture/compatibility.md',
+                                     'docs/security/zero-trust-boundaries.md'):
                             data=archive.read(name) if path.suffix=='.zip' else archive.extractfile(name).read()
                             self.assertEqual(data,(package.ROOT/name).read_bytes())
+                        names=archive.namelist() if path.suffix=='.zip' else archive.getnames()
+                        self.assertFalse(any(name.startswith('docs/adr/') for name in names))

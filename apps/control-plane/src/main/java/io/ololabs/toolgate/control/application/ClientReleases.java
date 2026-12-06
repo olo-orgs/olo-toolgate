@@ -26,6 +26,7 @@ import java.util.*;
  *  rollouts and permits stay separate reviewed authorities. */
 public final class ClientReleases {
     public static final String JAVA_SDK_MAIN = "io.ololabs.toolgate.runtime.Main";
+    /** The SDK runtime a Java package manifest declares; Python packages declare "python". */
     public static final String RUNTIME_ID = "jvm";
     private static final JsonNodeFactory JSON = JsonNodeFactory.instance;
     private static final int MAX_DOCUMENT = 32768;
@@ -78,17 +79,19 @@ public final class ClientReleases {
         var content = store.transaction(actor.tenant(), false, tx -> {
             actor.requireAdmin(); new ManagementAccess(codec).requireAll(tx.load(), actor.userId(), "package.publish", clock.millis());
             if (tx.packages().version(digest) == null) throw new Failure(ErrorCode.NOT_FOUND, 404, "Package not found");
-            var deployment = tx.packages().deployment(PackageArchive.validate(tx.packages().content(digest), this::node).manifest().path("id").asText());
+            var deployment = tx.packages().deployment(PackageArchive.validate(tx.packages().content(digest), this::node, true).manifest().path("id").asText());
             var server = new HashSet<String>(); if (deployment != null) node(deployment).path("toolIds").forEach(t -> server.add(t.asText()));
             return Map.entry(tx.packages().content(digest), server);
         });
-        var verified = PackageArchive.validate(content.getKey(), this::node); var manifest = verified.manifest();
+        // A stored package passed upload; its trigger exports were accepted then (ADR 058).
+        var verified = PackageArchive.validate(content.getKey(), this::node, true); var manifest = verified.manifest();
         String packageId = manifest.path("id").asText(), version = manifest.path("version").asText();
         String language = manifest.path("sdk").path("language").asText();
         if (!Set.of("JAVA", "PYTHON").contains(language)) throw incompatible("Only Java and Python SDK packages have a client runtime");
         boolean python = "PYTHON".equals(language);
         if (python && settings.pythonBaseRepository() == null) throw incompatible("Configure an approved Python base image before releasing Python tools");
         String runtimeId = python ? "python" : RUNTIME_ID;
+        String deviceRuntime = deviceRuntimeId(packageId, runtimeId);
         String filename = python ? "tool.pyz" : "tool.jar";
         var jars = new ArrayList<JsonNode>(); for (var a : manifest.path("artifacts")) if (runtimeId.equals(a.path("runtimeId").asText())) jars.add(a);
         if (jars.size() != 1 || !jars.get(0).path("path").asText().endsWith(python ? ".pyz" : ".jar")) throw incompatible("A client release needs exactly one SDK artifact");
@@ -103,10 +106,13 @@ public final class ClientReleases {
             var entry = JSON.objectNode().put("toolId", toolId).put("supported", reason == null); if (reason != null) entry.put("reason", reason);
             report.add(entry); if (reason == null) supported.add(tool);
         }
-        if (supported.isEmpty()) throw incompatible("No export of this package can run on a client device");
+        // Client trigger exports run from the same image and SDK entry point (ADR 058); server-only ones are not released.
+        var triggers = new ArrayList<JsonNode>();
+        for (var trigger : manifest.path("triggers")) if (clientTrigger(trigger, runtimeId)) triggers.add(trigger);
+        if (supported.isEmpty() && triggers.isEmpty()) throw incompatible("No export of this package can run on a client device");
 
         var image = push(packageId, version, jar, python);
-        var runtime = JSON.objectNode().put("id", runtimeId).put("kind", python ? "PYTHON_SDK" : "JAVA_SDK").put("image", image.reference()).put("version", image.javaVersion());
+        var runtime = JSON.objectNode().put("id", deviceRuntime).put("kind", python ? "PYTHON_SDK" : "JAVA_SDK").put("image", image.reference()).put("version", image.javaVersion());
         var document = JSON.objectNode().put("formatVersion", 1).put("packageId", packageId).put("version", version);
         var platforms = document.putArray("platforms"); settings.platforms().forEach(platforms::add);
         var architectures = document.putArray("architectures"); image.architectures().forEach(architectures::add);
@@ -115,7 +121,7 @@ public final class ClientReleases {
         var tools = document.putArray("tools"); var tests = document.putArray("selfTests"); var records = new ArrayList<ObjectNode[]>();
         for (var tool : supported) {
             var d = tool.path("descriptor"); String toolId = d.path("toolId").asText(); var authorization = PackageAuthorization.of(d);
-            var registration = JSON.objectNode().put("toolId", toolId).put("action", authorization.action()).put("runtimeId", runtimeId)
+            var registration = JSON.objectNode().put("toolId", toolId).put("action", authorization.action()).put("runtimeId", deviceRuntime)
                 .put("entryPoint", "/opt/tool/" + packageId + "/" + filename);
             registration.set("inputSchema", d.get("inputSchema")); registration.set("outputSchema", d.get("outputSchema"));
             // The device brokers its files area only as the signed registration grants (ADR 027).
@@ -138,13 +144,28 @@ public final class ClientReleases {
             definition.putArray("actions").addObject().put("name", authorization.action()).putArray("resourceKinds").add("CUSTOM");
             String reconciliation = PackageReconciliation.of(d);
             if (reconciliation != null) definition.put("reconciliation", reconciliation);
+            var businessKeyPolicy=BusinessKeyPolicies.packaged(d);
+            if(businessKeyPolicy!=null)definition.set("businessKeyPolicy",node(codec.json(businessKeyPolicy)));
             definition.set("inputSchema", d.get("inputSchema")); definition.set("outputSchema", d.get("outputSchema"));
             var controlTool = JSON.objectNode().put("id", toolId).put("name", toolId).put("enabled", true).put("revision", 1);
             controlTool.set("definition", definition); controlTool.put("extractorId", extractorId).put("version", version).put("packageDigest", managed);
             tools.add(registration);
             var example = examples.get(toolId.substring(toolId.indexOf('/') + 1));
             tests.addObject().put("toolId", toolId).<ObjectNode>set("arguments", example[0]).set("expectedOutput", example[1]);
-            records.add(new ObjectNode[]{controlTool, extractor});
+            var effect = JSON.objectNode().put("toolId", toolId).put("safety", d.path("effect").path("safety").asText("UNKNOWN"));
+            records.add(new ObjectNode[]{controlTool, extractor, effect,
+                DeviceFileQualification.evidence(d, registration, runtime)});
+        }
+        if (!triggers.isEmpty()) {
+            var registrations = document.putArray("triggers");
+            for (var trigger : triggers) {
+                var d = trigger.path("descriptor");
+                boolean reads = false;
+                for (var permission : d.path("permissions")) reads |= permission.asText().equals("DEVICE_FILES_READ");
+                registrations.addObject().put("triggerId", d.path("triggerId").asText()).put("packageDigest", digest)
+                    .put("triggerDescriptorDigest", trigger.path("triggerDescriptorDigest").asText()).put("runtimeId", deviceRuntime)
+                    .put("entryPoint", "/opt/tool/" + packageId + "/" + filename).put("fileAccess", reads ? "READ" : "NONE");
+            }
         }
         // The profiles carry each extractor exactly as the directory stores it, so devices report matching tool digests.
         var stored = directory(actor, packageId, records, requestId);
@@ -170,6 +191,25 @@ public final class ClientReleases {
         }
         codec.model(codec.json(result), io.ololabs.toolgate.contracts.v2.ClientRelease.class);
         return new Store.Reply(200, codec.json(result), 0);
+    }
+
+    /**
+     * The device runtime of one package's release. Each release runs its own image, and a device holds the runtimes of
+     * all its assigned packages under unique ids (docs/client/package-deployment.md), so the id is scoped to the package;
+     * a package id too long for an identifier is replaced by its digest.
+     */
+    public static String deviceRuntimeId(String packageId, String runtimeId) {
+        String scoped = packageId + "/" + runtimeId;
+        return scoped.length() <= 128 && scoped.matches("^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$") ? scoped
+            : DirectoryService.digest(packageId).substring(0, 64) + "/" + runtimeId;
+    }
+
+    /** A trigger export a device can run: declared for clients, on the SDK runtime and entry point of this release. */
+    private static boolean clientTrigger(JsonNode trigger, String runtimeId) {
+        boolean client = false;
+        for (var executor : trigger.path("descriptor").path("executors")) client |= executor.asText().equals("CLIENT");
+        return client && runtimeId.equals(trigger.path("runtimeId").asText())
+            && ("python".equals(runtimeId) ? "toolgate.runtime" : JAVA_SDK_MAIN).equals(trigger.path("entryPoint").asText());
     }
 
     /** Why a device cannot run this export, or null. Devices have no broker, routes, secrets, globals or claims. */
@@ -272,6 +312,18 @@ public final class ClientReleases {
             var before = tx.load(); var entries = new HashMap<>(before.entries()); boolean changed = false; var stored = new HashMap<String, JsonNode>();
             for (var pair : records) {
                 var tool = pair[0].deepCopy(); var extractor = pair[1].deepCopy(); String toolId = tool.get("id").asText();
+                String evidence = effectEvidenceKey(codec, toolId, tool.path("packageDigest").asText());
+                String descriptor = codec.json(pair[2]);
+                String previousEvidence = tx.packages().document(evidence);
+                if (previousEvidence == null) tx.packages().saveDocument(evidence, descriptor);
+                else if (!previousEvidence.equals(descriptor)) throw Failure.conflict();
+                if (pair[3] != null) {
+                    String key = DeviceFileQualification.key(codec, toolId, tool.path("packageDigest").asText());
+                    String proof = codec.json(pair[3]);
+                    String previous = tx.packages().document(key);
+                    if (previous == null) tx.packages().saveDocument(key, proof);
+                    else if (!previous.equals(proof)) throw Failure.conflict();
+                }
                 changed |= put(entries, Kind.EXTRACTOR, extractor.get("id").asText(), extractor, true);
                 stored.put(toolId, node(entries.get(Kind.EXTRACTOR.id(extractor.get("id").asText())).document()));
                 boolean added = !entries.containsKey(Kind.TOOL.id(toolId));
@@ -285,6 +337,9 @@ public final class ClientReleases {
             tx.audit(actor.id(), "PACKAGE_CLIENT_RELEASE", "package:" + packageId, after.revision(), requestId, DirectoryService.digest(codec.json(stored)));
             return stored;
         });
+    }
+    static String effectEvidenceKey(Codec codec, String toolId, String managedDigest) {
+        return Canonical.digest((JsonNode) codec.value(codec.json(List.of("client-release-effect/v1", toolId, managedDigest))));
     }
     private boolean put(Map<Ids.RecordId, Directory.Entry> entries, Kind kind, String id, ObjectNode document, boolean enabled) {
         var previous = entries.get(kind.id(id));

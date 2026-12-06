@@ -119,6 +119,10 @@
           },
           "uniqueItems": true,
           "maxItems": 32
+        },
+        "dataClearance": {
+          "$ref": "control.schema.json#/$defs/ControlDataClearance",
+          "description": "Absent means INTERNAL."
         }
       },
       "required": [
@@ -786,6 +790,9 @@
         },
         "evidence": {
           "$ref": "control.schema.json#/$defs/ControlAuditEvidence"
+        },
+        "triggerLifecycleEvidence": {
+          "$ref": "control.schema.json#/$defs/ControlTriggerLifecycleEvidence"
         }
       },
       "required": [
@@ -799,6 +806,45 @@
         "occurredAt",
         "requestDigest"
       ]
+    },
+    "ControlTriggerLifecycleEvidence": {
+      "type": "object",
+      "description": "Scope, reason and resolved state changes for a trigger assignment lifecycle action.",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "../v2/trigger.schema.json#/$defs/TriggerLifecycleAction"
+        },
+        "scopeKind": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 12,
+          "pattern": "^(devices|deviceGroups|instances)$"
+        },
+        "scopeIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4096,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 257
+          }
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "changes": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "$ref": "../v2/trigger.schema.json#/$defs/TriggerInstanceChange"
+          }
+        }
+      },
+      "required": ["action", "scopeKind", "scopeIds", "reason", "changes"]
     },
     "ControlAuditEvidence": {
       "type": "object",
@@ -921,7 +967,10 @@
       "properties": {
         "permissions": {
           "type": "array",
-          "items": {"type": "string", "pattern": "^[a-z][a-z_]*\\.[a-z][a-z_]*$"},
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z_]*\\.[a-z][a-z_]*$"
+          },
           "maxItems": 256,
           "uniqueItems": true,
           "description": "Server-derived available feature actions; target-specific authorization is rechecked for each request."
@@ -941,6 +990,10 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256
+        },
+        "canReadPublishedWorkflows": {
+          "type": "boolean",
+          "description": "Whether the current user has tenant-wide access to published workflow and agent configuration."
         }
       },
       "required": [
@@ -1205,7 +1258,11 @@
         "REPLACE_CONFLICTS",
         "ONE_DEVICE_PER_ACCOUNT",
         "REQUIRED_REVIEWS_CHANGE",
-        "RATE_LIMITED"
+        "RATE_LIMITED",
+        "BOUND_SERVICE_EFFECT_REQUIRED",
+        "EFFECT_CONSENT_REQUIRED",
+        "EFFECT_CONSENT_MISMATCH",
+        "EFFECT_CONSENT_EXHAUSTED"
       ]
     },
     "ControlErrorDetail": {
@@ -1248,6 +1305,16 @@
       "required": [
         "requiredReviews"
       ]
+    },
+    "ControlDataClearance": {
+      "type": "string",
+      "enum": [
+        "PUBLIC",
+        "INTERNAL",
+        "CONFIDENTIAL",
+        "RESTRICTED"
+      ],
+      "description": "Highest data classification members may read in trigger events and deliveries (ADR 058, plan 12.2)."
     }
   }
 }

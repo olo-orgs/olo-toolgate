@@ -18,7 +18,7 @@ import zipfile
 from unittest.mock import patch
 
 import yaml
-from tools.release import identity, prepare, pipeline, central
+from tools.release import identity, prepare, pipeline, central, config
 from tools.release.bundle import checksum_assets
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -140,21 +140,41 @@ class ReleaseAllocationTests(unittest.TestCase):
 
 
 class VersionPropagationTests(unittest.TestCase):
+    def assert_api_versions(self, root, expected):
+        for family in ('openapi', 'asyncapi'):
+            documents = list((root/'packages/contracts'/family).rglob('*.yaml'))
+            self.assertTrue(documents, family)
+            for path in documents:
+                with self.subTest(api=path.relative_to(root).as_posix(), version=expected):
+                    self.assertEqual(yaml.safe_load(path.read_text(encoding='utf-8'))['info']['version'], expected)
+
     def test_real_generators_stamp_all_release_components_without_changing_wire_schemas(self):
         with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary)
             exact = {'VERSION','LICENSE','NOTICE.md','CHANGELOG.md','RELEASE-NOTES.md','Cargo.toml','Cargo.lock','package.json','build.gradle.kts',
-                     'package-lock.json','apps/admin-ui/package.json','apps/browser-extension/manifest.json',
-                     'deploy/helm/olo-toolgate/Chart.yaml','tools/contracts/version.py','tools/contracts/generate.py'}
+                     'package-lock.json','apps/admin-ui/package.json','apps/browser-extension/manifest.json','core-mcp/echo/toolgate.json','examples/tool-builder-json/toolgate.json',
+                     'deploy/helm/olo-toolgate/Chart.yaml','deploy/helm/olo/Chart.yaml','deploy/helm/olo-device/Chart.yaml','tools/contracts/version.py','tools/contracts/generate.py',
+                     'tool-sdk/python-sdk/pyproject.toml','tool-sdk/python-sdk/src/toolgate/_version.py',
+                     'apps/langgraph-runtime/pyproject.toml'}
             names = subprocess.check_output(['git','ls-files','-z'], cwd=ROOT).decode().split('\0')
+            names = set(names) | {'apps/langgraph-runtime/pyproject.toml'}
             for name in names:
-                if name and (name in exact or name.startswith(('packages/contracts/', 'config/initial/')) or name.endswith('/gradle-artifact.lockfile')):
+                if name and (name in exact or name.startswith(('packages/contracts/', 'config/initial/', '.changes/')) or name.endswith('/gradle-artifact.lockfile')):
                     path = target/name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(ROOT/name, path)
             before = {p.relative_to(target).as_posix():p.read_bytes() for p in (target/'packages/contracts/schemas').rglob('*.json')}
             prepare.stamp(target, release())
+            self.assert_api_versions(target, '1.0.0-beta.42')
+            rendered = (target/'RELEASE-NOTES.md').read_text(encoding='utf-8')
+            self.assertIn('# OLO ToolGate 1.0.0-beta.42 release notes', rendered)
+            for language in ('java', 'rust', 'typescript', 'php'):
+                self.assertEqual(rendered, (target/f'packages/contracts/{language}/RELEASE-NOTES.md').read_text(encoding='utf-8'))
             self.assertEqual((target/'VERSION').read_text().strip(), '1.0.0-beta.42')
+            self.assertEqual(tomllib.loads((target/'apps/langgraph-runtime/pyproject.toml').read_text())['project']['version'], '1.0.0b42')
+            self.assertEqual(tomllib.loads((target/'tool-sdk/python-sdk/pyproject.toml').read_text())['project']['version'], '1.0.0b42')
+            self.assertEqual(json.loads((target/'core-mcp/echo/toolgate.json').read_text())['sdkVersion'], '1.0.0-beta.42')
+            self.assertEqual(json.loads((target/'examples/tool-builder-json/toolgate.json').read_text())['sdkVersion'], '1.0.0-beta.42')
             self.assertEqual((target/'packages/contracts/VERSION').read_text().strip(), '1.0.0-beta.42')
             self.assertEqual(tomllib.loads((target/'Cargo.toml').read_text())['workspace']['package']['version'], '1.0.0-beta.42')
             lock = tomllib.loads((target/'Cargo.lock').read_text())
@@ -169,6 +189,39 @@ class VersionPropagationTests(unittest.TestCase):
             extension = json.loads((target/'apps/browser-extension/manifest.json').read_text())
             self.assertEqual(extension['version'], '1.0.0.42')
             self.assertEqual(extension['version_name'], '1.0.0-beta.42')
+            self.assertEqual(before, {p.relative_to(target).as_posix():p.read_bytes() for p in (target/'packages/contracts/schemas').rglob('*.json')})
+
+            # Reproduce the release/2.x selection/materialization/verification boundary
+            # with the carried-forward v2.0 contributor series, using real Git and generators.
+            prepare.write_json(target/'version.json', dict(version='2.0.0', tag='dev'))
+            prepare.run('git', 'init', '-q', cwd=target)
+            prepare.run('git', 'add', '--all', cwd=target)
+            prepare.run('git', '-c', 'user.name=Release Test', '-c', 'user.email=release-test@example.invalid',
+                        'commit', '-qm', 'Release source', cwd=target)
+            sha = prepare.run('git', 'rev-parse', 'HEAD', cwd=target)
+            selected = dict(schemaVersion=1, **identity.versions('2.0.0', 1, 'Beta'),
+                            sourceBranch='release/2.x', sourceCommit=sha, commit=sha, buildRun='100')
+            selected['branch'] = 'release/2.x'
+            selection = target/'selection.json'
+            prepare.write_json(selection, selected)
+            with patch.dict(os.environ, GITHUB_REF_NAME='release/2.x'):
+                config.materialize(target, selection=selection)
+            pipeline.verify_source(target, selected)
+            self.assert_api_versions(target, '2.0.0-beta.1')
+            from tools.release import notes
+            assets = target/'assets'
+            notes.generate(target, assets)
+            contributors = json.loads((assets/'contributors.json').read_text())
+            self.assertEqual(contributors['version'], 'v2.0.0-beta.1')
+            original_people = {(yaml.safe_load(path.read_text(encoding='utf-8'))['contributor']['name'],
+                                yaml.safe_load(path.read_text(encoding='utf-8'))['contributor'].get('github'))
+                               for path in (ROOT/'.changes/v1.0').glob('*.yaml')}
+            release_people = {(fragment['contributor']['name'], fragment['contributor'].get('github'))
+                              for fragment in contributors['fragments']}
+            self.assertTrue(original_people <= release_people)
+            self.assertTrue(all(fragment['file'].startswith('.changes/v2.0/')
+                                for fragment in contributors['fragments']))
+            self.assertIn('2.0.0-beta.1', (assets/'RELEASE-NOTES.md').read_text(encoding='utf-8'))
             self.assertEqual(before, {p.relative_to(target).as_posix():p.read_bytes() for p in (target/'packages/contracts/schemas').rglob('*.json')})
 
 
@@ -218,10 +271,16 @@ class ReleaseBundleTests(unittest.TestCase):
             pipeline.validate_bundle()
 
     def test_missing_platform_image_cannot_pass_even_with_recomputed_checksums(self):
-        (self.output/'images/device/image.tar').unlink()
-        self.rechecksum()
-        with self.assertRaisesRegex(ValueError, 'missing a required image'):
-            pipeline.validate_bundle()
+        for component in ('device', 'langgraph_runtime'):
+            with self.subTest(component=component):
+                path = self.output/'images'/component/'image.tar'
+                content = path.read_bytes()
+                path.unlink()
+                self.rechecksum()
+                with self.assertRaisesRegex(ValueError, 'missing a required image'):
+                    pipeline.validate_bundle()
+                path.write_bytes(content)
+                self.rechecksum()
 
 
 class RegistryResumeTests(unittest.TestCase):
@@ -265,6 +324,8 @@ class RegistryResumeTests(unittest.TestCase):
     def test_alias_order_does_not_compare_build_numbers_as_strings(self):
         self.assertGreater(pipeline.version_order('1.0.0-beta.42'), pipeline.version_order('1.0.0-beta.9'))
         self.assertGreater(pipeline.version_order('1.0.0-rc.43'), pipeline.version_order('1.0.0-beta.42'))
+        self.assertGreater(pipeline.version_order('1.0.0-beta.3'), pipeline.version_order('1.0.0-alpha.2'))
+        self.assertGreater(pipeline.version_order('1.0.0-alpha.2'), pipeline.version_order('1.0.0-dev.1'))
         self.assertGreater(pipeline.version_order('1.0.0'), pipeline.version_order('1.0.0-rc.43'))
 
 
@@ -293,21 +354,38 @@ class PackageVersionTests(unittest.TestCase):
             tar(f'olo-toolgate-contracts-{version}.crate',{f'olo-toolgate-contracts-{version}/Cargo.toml':f'[package]\nversion = "{version}"\n'})
             tar(f'olo-toolgate-contracts-{version}.tar.gz',{'VERSION':version+'\n'})
             tar(f'olo-toolgate-{version}.tgz',{'olo-toolgate/Chart.yaml':f'version: {version}\nappVersion: "{version}"\n'})
+            tar(f'olo-{version}.tgz', {
+                'olo/Chart.yaml': yaml.safe_dump(dict(name='olo', version=version, appVersion=version,
+                    dependencies=[dict(name='olo-toolgate', alias='core', version=version),dict(name='olo-device',alias='devices',version=version,condition='devices.enabled')])),
+                'olo/values.yaml': yaml.safe_dump(dict(runtime=dict(enabled=True), listener=dict(enabled=True), devices=dict(enabled=False))),
+                'olo/charts/olo-toolgate/Chart.yaml': yaml.safe_dump(dict(version=version, appVersion=version)),
+                'olo/charts/olo-device/Chart.yaml': yaml.safe_dump(dict(version=version, appVersion=version))})
+            tar(f'olo-device-{version}.tgz',{'olo-device/Chart.yaml':yaml.safe_dump(dict(name='olo-device',version=version,appVersion=version)),
+                'olo-device/values.yaml':yaml.safe_dump({'global':dict(imageRegistry='ghcr.io/olo-labs')})})
             tar(f'olo-toolgate-admin-ui-{version}.tar',{'release.json':json.dumps(dict(version=version,contracts=version))})
             with zipfile.ZipFile(assets/f'olo-toolgate-contracts-php-{version}.zip','w') as archive:
                 archive.writestr('src/ContractSet.php',f"public const VERSION = '{version}';")
-            pipeline.verify_packages(release(), assets)
-            jar(f'toolgate-sdk-api-{version}.jar','0.10.0-dev')
-            with self.assertRaisesRegex(ValueError,'JAR embedded version'):
-                pipeline.verify_packages(release(), assets)
+            from bot.bundle import pack,digest
+            config=copy.deepcopy(json.loads((ROOT/'tests/fixtures/contracts/v2/valid.json').read_text(encoding='utf-8'))['WorkflowConfiguration'])
+            config['dispatchBindings']=[]
+            for agent in config['agentDefinitions']:agent['contextSources']=[]
+            data,manifest=pack(dict(profileVersion=2,profileId='test',packages=[],workflows=config),{},[],[],dict(version=version,sourceCommit=PREPARED,build='42'))
+            (assets/'test-profile.olo').write_bytes(data)
+            identity=('test',config['workflows'][0]['id'])
+            prepare.write_json(assets/f'olo-profiles-{version}.json',dict(format='olo-profiles',version=version,sourceCommit=PREPARED,profiles=[dict(configuration=identity[0],workflowId=identity[1],filename='test-profile.olo',sha256=digest(data),bytes=len(data),packages=manifest['packages'])]))
+            with patch('tools.release.profiles.expected_profiles',return_value={identity}), patch('tools.release.tool_packages.validate'):
+                pipeline.verify_packages(dict(release(),commit=PREPARED), assets)
+                jar(f'toolgate-sdk-api-{version}.jar','0.10.0-dev')
+                with self.assertRaisesRegex(ValueError,'JAR embedded version'):
+                    pipeline.verify_packages(dict(release(),commit=PREPARED), assets)
 
 
 class OriginalBuildGateTests(unittest.TestCase):
     def test_reuse_requires_successful_original_platform_gates_and_reserved_run(self):
         info=dict(release(),commit=PREPARED,buildRun='200')
         producer=dict(path='.github/workflows/build-release.yml',event='workflow_dispatch',
-                      head_branch='main',head_sha=SHA,repository=dict(full_name='olo-labs/olo-toolgate'))
-        names=['foundation / check','clients / public-bundle','images / verify','Collect immutable release bundle']
+                      head_branch=info['branch'],head_sha=PREPARED,repository=dict(full_name='olo-labs/olo-toolgate'))
+        names=['preflight / metadata','foundation / check','clients / public-bundle','images / verify','Collect immutable release bundle']
         names += ['clients / native ('+target+')' for target in (
             'x86_64-unknown-linux-gnu','aarch64-unknown-linux-gnu','x86_64-pc-windows-msvc',
             'aarch64-pc-windows-msvc','x86_64-apple-darwin','aarch64-apple-darwin')]
@@ -322,12 +400,108 @@ class OriginalBuildGateTests(unittest.TestCase):
                 with self.subTest(conclusion=conclusion),self.assertRaises(ValueError):
                     pipeline.verify_run('200',collected=True)
             jobs[-1]['conclusion']='success'
+            for field, wrong in (('head_branch', 'main'), ('head_sha', SHA)):
+                original = producer[field]
+                producer[field] = wrong
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'trusted'):
+                    pipeline.verify_run('200', collected=True)
+                producer[field] = original
             producer['event']='pull_request'
             with self.assertRaisesRegex(ValueError,'trusted'):
                 pipeline.verify_run('200',collected=True)
 
 
+class ImmutablePublicationTests(unittest.TestCase):
+    def test_only_a_verified_original_bundle_can_claim_a_release_line_version(self):
+        attempt = dict(release(), branch='release/1.x', prepareRun='200')
+        info = dict(attempt, commit=PREPARED, buildRun='200')
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(pipeline, 'OUTPUT', Path(temporary)), \
+                patch.object(pipeline, 'validate_bundle', return_value=info), \
+                patch.object(pipeline, 'verify_run', side_effect=ValueError('Missing verification')) as verify, \
+                patch.object(prepare, 'create_tag') as create, patch.object(prepare, 'claim') as claim, \
+                patch.dict(os.environ, GITHUB_RUN_ID='200', GITHUB_SHA=PREPARED):
+            with self.assertRaisesRegex(ValueError, 'Missing verification'):
+                pipeline.claim_verified_bundle()
+            create.assert_not_called()
+            claim.assert_not_called()
+            receipt = Path(temporary)/'assets/build-manifest.json'
+            receipt.parent.mkdir()
+            receipt.write_text(json.dumps(dict(controllerCommit=PREPARED)), encoding='utf-8')
+            verify.side_effect = None
+            verify.return_value = dict(head_sha=PREPARED)
+            pipeline.claim_verified_bundle()
+            verify.assert_called_with('200', collected=True, require_claim=False)
+            create.assert_called_once_with(info['preparedTag'], PREPARED, attempt)
+            claim.assert_called_once_with(PREPARED, info, '')
+    def test_publish_uses_prepared_identity_after_branch_advances(self):
+        info = dict(release(), commit=PREPARED)
+        with patch.object(prepare, 'tag', return_value=(PREPARED, info)) as tag, \
+                patch.object(prepare, 'resolve', side_effect=AssertionError('Moving branch must not be resolved')):
+            pipeline.verify_prepared_release(info)
+            tag.assert_called_once_with(info['preparedTag'])
+        for record in (None, (SHA, info), (PREPARED, dict(info, version='1.0.0-beta.99')),
+                       (PREPARED, dict(info, branch='release/2.x')), (PREPARED, dict(info, build=99))):
+            with self.subTest(record=record), patch.object(prepare, 'tag', return_value=record):
+                with self.assertRaisesRegex(ValueError, 'Immutable prepared tag'):
+                    pipeline.verify_prepared_release(info)
+
+
+class NpmChannelTests(unittest.TestCase):
+    def test_query_uses_existing_version_without_relying_on_latest(self):
+        info = release()
+        coordinate = '@olo-labs/toolgate-contracts@'+info['version']
+        for tags, writes in [('{}', True), ('{"beta":"1.0.0-beta.9"}', True),
+                             ('{"beta":"1.0.0-beta.99"}', False)]:
+            with self.subTest(tags=tags), patch.object(pipeline, 'run') as run:
+                run.return_value.stdout = tags
+                pipeline.advance_npm_channel(info, dict(npm=coordinate))
+                self.assertEqual(run.call_args_list[0].args[:4], ('npm', 'view', coordinate, 'dist-tags'))
+                self.assertEqual(run.call_count, 2 if writes else 1)
+
+
+class DockerHubPublicationTests(unittest.TestCase):
+    def test_resume_and_conflicting_images(self):
+        info = dict(release(), commit=PREPARED)
+        doc = dict(Id='sha256:checked', Config=dict(Labels={
+            'org.opencontainers.image.version':info['version'],
+            'org.opencontainers.image.revision':PREPARED}))
+        remote = dict(Descriptor=dict(digest='sha256:remote'), SchemaV2Manifest=dict(config=dict(digest=doc['Id'])))
+        with patch.dict(os.environ, DOCKERHUB_NAMESPACE='olo-labs', DOCKERHUB_USERNAME='publisher', DOCKERHUB_TOKEN='test'), \
+                patch.object(pipeline, 'IMAGES', {'control':('local:tested','olo-toolgate-control')}), \
+                patch.object(pipeline, 'run') as run, patch.object(pipeline, 'remote_manifest') as manifest, \
+                patch.object(prepare, 'create_tag') as tag:
+            run.return_value.stdout = json.dumps([doc])
+            for responses, pushes in [([None, remote],1), ([remote],0)]:
+                run.reset_mock()
+                manifest.side_effect = responses
+                result = pipeline.publish_dockerhub(info)
+                self.assertEqual(result['control'], 'docker.io/olo-labs/olo-toolgate-control@sha256:remote')
+                self.assertEqual(sum(c.args[:2] == ('docker','push') for c in run.call_args_list), pushes)
+                self.assertEqual(run.call_args_list[-1].args, ('docker','logout','docker.io'))
+            remote['SchemaV2Manifest']['config']['digest'] = 'sha256:wrong'
+            manifest.side_effect = [remote]
+            with self.assertRaisesRegex(ValueError, 'different image'):
+                pipeline.publish_dockerhub(info)
+            self.assertEqual(run.call_args_list[-1].args, ('docker','logout','docker.io'))
+
+
 class ProductWorkflowTests(unittest.TestCase):
+    def test_quality_workflow_supports_explicit_blocking_checks(self):
+        workflow = yaml.safe_load((ROOT/'.github/workflows/quality-summary.yml').read_text())
+        job = workflow['jobs']['reports']
+        self.assertEqual(job['continue-on-error'], '${{ !inputs.required_checks }}')
+        for step in job['steps']:
+            if 'continue-on-error' in step:
+                if (step.get('uses') == './.github/actions/java-dependency-cache'
+                        and step.get('with', {}).get('mode') == 'save'):
+                    self.assertTrue(step['continue-on-error'])
+                else:
+                    self.assertEqual(step['continue-on-error'], '${{ !inputs.required_checks }}')
+        sonar = next(step for step in job['steps'] if step.get('id') == 'sonar')
+        self.assertIn('-Dsonar.qualitygate.wait=${{ inputs.required_checks }}', sonar['run'])
+        self.assertIn('then exit 1', sonar['run'])
+
     def test_two_manual_entrypoints_keep_build_credentials_separate(self):
         prepare_workflow = yaml.safe_load((ROOT/'.github/workflows/create-release-branch.yml').read_text())
         workflow = yaml.safe_load((ROOT/'.github/workflows/build-release.yml').read_text())
@@ -335,7 +509,19 @@ class ProductWorkflowTests(unittest.TestCase):
             self.assertEqual(set(document['on']), {'workflow_dispatch'})
         jobs = workflow['jobs']
         self.assertEqual(jobs['publish']['environment'], 'production-release')
-        self.assertIn('needs.collect.result', jobs['publish']['if'])
+        self.assertNotIn('coverage', jobs)
+        self.assertEqual(set(jobs['collect']['needs']), {'select', 'preflight', 'foundation', 'clients', 'images'})
+        self.assertNotIn('release_branch', workflow['on']['workflow_dispatch']['inputs'])
+        channel = workflow['on']['workflow_dispatch']['inputs']['channel']
+        self.assertEqual((channel['options'], channel['default']), (['dev', 'alpha', 'beta', 'rc', 'release'], 'dev'))
+        self.assertNotIn('channel', prepare_workflow['on']['workflow_dispatch']['inputs'])
+        self.assertEqual(jobs['select']['if'], "startsWith(github.ref, 'refs/heads/release/')")
+        self.assertEqual(jobs['claim']['needs'], ['select', 'collect'])
+        self.assertEqual(jobs['collect']['permissions']['contents'], 'read')
+        self.assertEqual(jobs['claim']['permissions'], {'contents': 'write', 'actions': 'read'})
+        self.assertEqual(jobs['claim']['steps'][-1]['run'],
+                         'python tools/release/pipeline.py claim-verified-bundle')
+        self.assertIn('needs.claim.result', jobs['publish']['if'])
         for name in ('foundation','clients','images'):
             self.assertEqual(jobs[name]['with']['source_sha'], '${{ needs.select.outputs.commit }}')
             self.assertNotIn('secrets', jobs[name])
@@ -344,7 +530,23 @@ class ProductWorkflowTests(unittest.TestCase):
         self.assertNotIn('tags', yaml.safe_load((ROOT/'.github/workflows/ci.yml').read_text())['on']['push'])
         download = next(s for s in jobs['publish']['steps'] if s.get('with',{}).get('name') == 'release-bundle')
         self.assertEqual(download['with']['run-id'], '${{ needs.select.outputs.buildRun }}')
-        self.assertEqual(jobs['publish']['steps'][-1]['run'], 'python tools/release/pipeline.py finalize')
+        steps = jobs['publish']['steps']
+        names = [step.get('name') for step in steps]
+        setup = next(index for index, step in enumerate(steps)
+                     if step.get('uses', '').startswith('actions/setup-python@'))
+        install = names.index('Install release Python dependencies')
+        publish = names.index('Validate original build evidence and resume registry publication')
+        self.assertEqual(steps[install]['run'], 'python -m pip install -r tools/release/notes-requirements.txt')
+        self.assertLess(setup, install)
+        self.assertLess(install, publish)
+        login = names.index('Log in to GHCR for image attestations')
+        self.assertGreater(login, publish)
+        self.assertLess(login, names.index('Attest Control image'))
+        self.assertIn('--password-stdin', steps[login]['run'])
+        self.assertEqual(steps[login]['env']['GH_TOKEN'], '${{ github.token }}')
+        self.assertEqual(steps[-1]['if'], 'always()')
+        self.assertEqual(steps[-1]['run'], 'docker logout ghcr.io')
+        self.assertEqual(steps[-2]['run'], 'python tools/release/pipeline.py finalize')
 
 
 if __name__ == '__main__':

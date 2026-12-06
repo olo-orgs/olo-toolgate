@@ -1,25 +1,46 @@
 # Tool Host
 
-**Status:** Admission, the content store, the broker, the Java launcher, enrollment as a device and Gateway dispatch are built (M0 parts 13 and 14). The quickstart image runs a Tool Host, and `tools/quickstart/check.py` calls a Java tool through `/mcp`. Sandbox isolation (network namespace, container) comes next.
-**Primary stack:** Rust
+The Tool Host verifies signed package content, admits governed invocations and
+runs server tools outside Control. It participates in enrollment, dispatch,
+leases and durable evidence delivery. Use the declared runtime profile: native
+execution and qualified rootless OCI have different isolation guarantees.
+Java 21 workers require their own immutable image and live qualification;
+Python qualification does not establish Java or Marketplace Demo 3 readiness.
+See [execution scope](../../docs/security/zero-trust-boundaries.md) and
+[rootless deployment](../../docs/operations/rootless-tool-host.md).
 
 ## Responsibility
 
 The Tool Host runs server tools (platform-requirements.md §11, §13.1). It admits a dispatch only with a permit Control signed for this host, claims the permit with Control, and runs the tool from the exact package, service profile and globals the permit pins. The tool reaches the network only through the host's broker, which builds every upstream request from the approved service profile and adds credentials itself.
 
-```text
-Gateway ── POST /v1/dispatch {permit, arguments} ──▶ Tool Host
-                                                      │ verify permit (signature, aud, window, jti, arguments digest)
-                                                      │ find package, profile, globals by digest
-                                                      │ Control: permits/consume ──▶ fencing token
-          ◀── ADMITTED {invocationId, fencingToken} ──┤
-                                                      │ start the runtime: ToolInput on stdin
-                                                      │   BROKER_REQUEST (stdout) ──▶ broker ──▶ upstream
-                                                      │   BROKER_RESPONSE (stdin) ◀── broker
-                                                      │ RESULT frame on stdout
-                                                      │ Control: effects/report
-          ◀── RESULT {invocationId, outcome, result} ─┘
+```mermaid
+sequenceDiagram
+    participant Gateway
+    participant Host as Tool Host
+    participant Control
+    participant Runtime
+    participant Broker
+    participant Resource as Approved resource
+    Gateway->>Host: POST /v1/dispatch (permit, arguments)
+    Host->>Host: Verify permit and pinned package, profile and globals
+    Host->>Control: Consume permit
+    Control-->>Host: Fencing token
+    Host-->>Gateway: ADMITTED (invocationId, fencingToken)
+    Host->>Runtime: ToolInput on stdin
+    Runtime->>Broker: BROKER_REQUEST on stdout
+    Broker->>Resource: Approved upstream request
+    Resource-->>Broker: Response
+    Broker-->>Runtime: BROKER_RESPONSE on stdin
+    Runtime-->>Host: RESULT on stdout
+    Host->>Control: Report effect
+    Host-->>Gateway: RESULT (invocationId, outcome, result)
 ```
+
+Compact permits are limited to 32 KiB. The same limit applies before decoding
+unverified refusal-correlation metadata, including relayed dispatches. Oversized
+permits therefore have no claimed ID or nonce in their refusal metadata; they
+never become authority. In-budget labels preserve correlation, while admission
+still requires a verified signature and current Control authorization.
 
 ## Run and verify
 
@@ -46,6 +67,7 @@ One JSON file, refused at startup if anything is wrong.
 | `enrollment` | `{identityDir, poolId?}`: enroll with Control as a device and fetch assignments (below). `identityDir` holds the device key, its certificate and the check-in sequence. |
 | `runtimes.javaPath` | The `java` the JVM launcher runs (default `java`, Java 17 or later). A bare name is looked up on the host's `PATH` at startup, because tool processes start with an empty environment. |
 | `runtimes.pythonPath` | Python 3.10+ for SDK `tool.pyz` artifacts (default `python3`, or `python` on Windows). Resolved at startup and launched with `-I` in the same clean environment and v2 broker protocol as Java. |
+| `sandbox` | Optional Linux rootless OCI tier; requires immutable pythonImage and brokerImage pins and delegated cgroups. Optional jvmImage enables Java 21 after its own live probe. See the [operator guide](../../docs/operations/rootless-tool-host.md). No in-process broker fallback. |
 | `limits` | `maxConcurrent`, `maxInputBytes`, `maxOutputBytes`, `syncDeadlineMs`, `memoryBytes`, `maxPermitWindowMs`. Each may only be lowered below the platform ceiling (platform-requirements.md §13.5). |
 | `developmentLoopbackHttp` | Lets the broker send plain http to loopback destinations. For development and tests only. |
 
@@ -54,6 +76,56 @@ Every accepted permit must name `control.tenantId`, even when another tenant use
 Enrolled hosts persist a versioned UUID binding before creating a device key or contacting Control. Changing the configured tenant fails without rewriting that state or key. Expiry, device deletion and renewed enrollment retain the UUID. Unsupported development journals or orphaned older keys are rejected unchanged; use an explicitly fresh identity directory rather than converting or deleting them automatically. Enrolled hosts persist the verified v2 manifest and signing-key floor alongside the UUID and canonical Control origin. An anonymous HTTPS client fetches discovery without presenting a device certificate. Certificates are checked against that tenant's published device-CA ring, exact identity claims, key fingerprint, client-only EKU and lifetime before use. Unknown CA IDs trigger a fixed-origin HTTPS refresh; ordinary untrusted envelopes cannot introduce an unknown signer. Deletion and re-enrollment retain the trust floor and origin.
 
 Preprovisioned hosts use the same v2 verification and tenant certificate rules. Mount only that tenant's certificate/key and public TLS roots; `identityTrustDirectory/authority.json` persists the owner, origin and trust floor. Startup verifies the host ID and refreshes discovery before readiness; subsequent requests refresh at least every four minutes. A changed origin, foreign certificate or retired CA fails before authenticated traffic. Protect this directory and isolate tenant processes, mounts and networks; these checks do not provide an operating-system sandbox.
+
+## Revocation delivery
+
+HTTPS hosts require a current signed kill snapshot before readiness or admission.
+The host obtains organization public keys and signed snapshots directly from its
+fixed Control origin using the accepted device certificate, then maintains an
+outbound two-second long poll. The private workDir/revocation journal persists
+tenant/origin binding, verified events and the epoch floor before acknowledging
+delivery. Restarts require a fresh authenticated fetch; unsupported journals are
+refused intact. Repair persistence faults before restarting. Protect the work
+directory from untrusted writers.
+
+Online acceptance must match the exact permit nonce, live deadline-clipped lease
+and verified package/runtime facts. Control returns the frozen attempt scope,
+including placement; subsequent host registration changes do not change it.
+Matching TERMINATE updates stop healthy execution; STOP_NEW preserves running
+attempts. Pending admissions register before T5; termination of an older execution
+survives recovery and full-fetch history pruning. The accepted epoch is bound once,
+so later metadata cannot revive work. Heartbeat and monotonic lease expiry remain
+independent of polling.
+
+On configured dedicated mTLS routes the Gateway also forwards Control-signed
+envelopes to POST /v1/kills. Hosts verify with their direct-Control keys, persist
+a merge and notify cancellation before their own PUSH acknowledgement. Relays
+cannot supply trust keys or prune state. Development HTTP dispatch rejects this
+route. Gateway delivery failures and recovery are logged without granting authority.
+The short admission permit bounds claiming a dispatch; an exactly consumed or
+admitted attempt's status instead observes its signed execution deadline, clipped
+to the original operation expiry. This metadata never renews its live lease.
+Local component tests do not qualify the full S22 connectivity SLO or compromised
+root-host containment; see the authoritative
+[execution status](../../docs/security/zero-trust-boundaries.md).
+
+## Authenticated inbound dispatch
+
+Configure dispatchTls with certificatePath, privateKeyPath, gatewayCaPath and
+gatewayCertificates (one to four exact current Gateway leaf PEM paths). Gateway
+leaves require the host tenant's canonical UUID as their sole OU and client-only
+EKU. TLS verifies the dedicated client CA before the host compares the accepted
+leaf with these pins. Forwarded certificate headers are never used. Admission
+still requires the signed permit and online nonce consumption.
+
+Without dispatchTls, a production host is outbound-only and accepts calls through
+Control's authenticated relay. Plain HTTP dispatch requires the separate explicit
+developmentDispatchHttp flag and a loopback address. This setting does not enable
+the broker's developmentLoopbackHttp egress policy. TLS and the development
+dispatch flag cannot be combined. Inbound keys/pins and the socket are validated
+before pull/authority tasks can accept work. The listener bounds simultaneous
+connections and TLS/header waits. Exact leaf rotation requires installing the
+new pin before switching the corresponding certificate.
 
 ## Dispatch
 
@@ -77,8 +149,8 @@ Everything is found by the digest the permit pins, never by name or version.
 
 | File | Digest |
 |---|---|
-| `packages/<hex>.tgpkg` | `packageDigest`: `sha256` of the package's `CHECKSUMS.sha256`. The package passes the CLI's archive rules and packager checks before first use. |
-| `profiles/<hex>.json` | `serviceProfileDigest`: the canonical digest (NFC, then RFC 8785) of the `ServiceProfile`. Its `revision` must equal `serviceProfileRevision` and its `packageId` the package's id. |
+| `packages/<hex>.olotool` | `packageDigest`: `sha256` of the package's `CHECKSUMS.sha256`. The package passes the CLI's archive rules and packager checks before first use. |
+| `bot/<hex>.json` | `serviceProfileDigest`: the canonical digest (NFC, then RFC 8785) of the `ServiceProfile`. Its `revision` must equal `serviceProfileRevision` and its `packageId` the package's id. |
 | `globals/<hex>.json` | `globalsDigest`: the canonical digest of the tool's resolved globals, one JSON object of name to value. |
 
 The permit's other pins are checked against the package: `toolDescriptorDigest` against the tool's definition, `runtimeDigest` against the canonical digest of the tool's `RuntimeDeclaration`, and `artifactDigest` against the tool's first artifact. `argumentsDigest` is `sha256` over the RFC 8785 form of the arguments, as Control's `Jcs.digest` computes it.
@@ -87,7 +159,7 @@ A verified package is unpacked once under `workDir/packages/<hex>/` (each artifa
 
 ## Runtime protocol
 
-The host starts the tool's runtime with a clean environment: `HOME` and the working directory are the invocation's own directory, plus `LANG`, `TOOLGATE_PROTOCOL=2` and `TOOLGATE_EXECUTION_TARGET=SERVER`. It speaks tool protocol v2 over stdio, the one protocol every executor uses ([ADR 027](../../docs/adr/027-one-tool-protocol-device-files.md)): it writes one `ToolInput` line to stdin, answers each `BROKER_REQUEST` frame on stdout with one `BROKER_RESPONSE` line on stdin, and takes the final `RESULT` frame, killing the process at the deadline. A tool runs from exactly one self-contained artifact, the one its permit pins, and a JVM tool's must be a jar, so the device needs only a JRE. The JVM launcher runs `java -Xmx<memory> -XX:+ExitOnOutOfMemoryError -cp tool.jar <entryPoint>`; the Java SDK's `Main` switches to governed mode on `TOOLGATE_PROTOCOL=2`. Another language needs a launcher in `runner.rs` and its `runtimeId` in `store::RUNTIMES`; admission, the store and the broker stay as they are.
+The host starts the tool's runtime with a clean environment: `HOME` and the working directory are the invocation's own directory, plus `LANG`, `TOOLGATE_PROTOCOL=2` and `TOOLGATE_EXECUTION_TARGET=SERVER`. It speaks tool protocol v2 over stdio, the one protocol every executor uses ([Device files area and the HotFolder package](../../docs/client/hotfolder.md)): it writes one `ToolInput` line to stdin, answers each `BROKER_REQUEST` frame on stdout with one `BROKER_RESPONSE` line on stdin, and takes the final `RESULT` frame, killing the process at the deadline. A tool runs from exactly one self-contained artifact, the one its permit pins, and a JVM tool's must be a jar, so the device needs only a JRE. The JVM launcher runs `java -Xmx<memory> -XX:+ExitOnOutOfMemoryError -cp tool.jar <entryPoint>`; the Java SDK's `Main` switches to governed mode on `TOOLGATE_PROTOCOL=2`. Another language needs a launcher in `runner.rs` and its `runtimeId` in `store::RUNTIMES`; admission, the store and the broker stay as they are.
 
 `secretHandles` are given only to tools with the `CREDENTIALS_IN_SANDBOX` permission. Other tools never see a secret: the broker adds credentials to their route calls.
 
@@ -151,7 +223,12 @@ Control takes these only from a registered Tool Host whose device id is the perm
 
 ## Not yet
 
-- Kill pushes, and the mTLS dispatch listener for Gateways on other machines (pull mode covers hosts the Gateway cannot reach).
-- A result outbox: a report Control does not take is logged, not retried.
-- Sandbox isolation beyond a clean environment and its own directory: the network namespace, firewall and container tiers of platform-requirements.md §11.5 and §11.6.
+- Full containment/interface qualification across every proposed platform tier; HOST_NATIVE alone is not an operating-system sandbox. Qualified OCI execution and its independent evidence remain separately configured.
 - Tunnel destinations, TCP, OAuth 2.0, token exchange and connection auth, streaming routes.
+
+Sensitive pools may set limits.controlLossGraceMs (1,000–120,000 ms) to a
+stricter healthy-host Control-loss bound. Successful heartbeats refresh this
+monotonic window; renewal scheduling is shortened accordingly. An unavailable
+or hung renewal cannot extend either this window or the accepted execution
+lease. The default uses the accepted lease alone. This does not bound a
+root-compromised host, and native endpoint policy remains independently scoped.

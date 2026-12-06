@@ -6,6 +6,10 @@ This page lists every HTTP route served by the **Gateway** container and the
 the MCP methods exposed on the Gateway's `/mcp` endpoint. Each entry gives the
 caller, the purpose and an example request and response.
 
+The [external workflow application guide](workflow-applications.md) owns the
+password-login, workflow admission, event-stream and signed-callback examples;
+the canonical Control OpenAPI contains their full request/response contracts.
+
 The canonical field definitions are the checked-in contracts:
 
 - [gateway-v1.yaml](../../packages/contracts/openapi/gateway-v1.yaml)
@@ -16,6 +20,10 @@ The canonical field definitions are the checked-in contracts:
 The examples on this page use the field names from those schemas, with safe
 placeholder values. Optional fields are often left out. Where this page and a
 schema disagree, the schema wins. Please report the difference.
+
+Version values such as `1.0.0-dev.1` are illustrative. The branch series and
+channel are defined in [version.json](../../version.json); the running service
+reports its actual build version.
 
 Route inventory was checked against `apps/gateway/src/http.rs`,
 `apps/gateway/src/mcp.rs` and the JAX-RS resources in
@@ -125,7 +133,7 @@ Some Control refusals name the records you must fix, using `ControlErrorDetail`:
 
 The `error` value is one of `UNRESOLVED_IDENTITIES`, `REPLACE_CONFLICTS`,
 `ONE_DEVICE_PER_ACCOUNT`, `REQUIRED_REVIEWS_CHANGE` or `RATE_LIMITED`. See
-[errors and idempotency](errors-and-idempotency.md).
+[errors and idempotency](api-reference.md).
 
 ---
 
@@ -368,7 +376,7 @@ Mcp-Method: server/discover
     "ttlMs": 0,
     "cacheScope": "private",
     "resultType": "complete",
-    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "0.10.0-dev"}}
+    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "1.0.0-dev.1"}}
   }
 }
 ```
@@ -406,7 +414,7 @@ Mcp-Method: tools/list
     "ttlMs": 0,
     "cacheScope": "private",
     "resultType": "complete",
-    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "0.10.0-dev"}}
+    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "1.0.0-dev.1"}}
   }
 }
 ```
@@ -465,7 +473,7 @@ Tool Host result (paths 1 and 2):
     "isError": false,
     "structuredContent": {"path": "workspace/readme.txt", "bytes": 1824},
     "resultType": "complete",
-    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "0.10.0-dev"}}
+    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "1.0.0-dev.1"}}
   }
 }
 ```
@@ -482,7 +490,7 @@ Client device relay result (path 3). The tool output is returned both as
     "structuredContent": {"path": "workspace/readme.txt", "bytes": 1824},
     "isError": false,
     "resultType": "complete",
-    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "0.10.0-dev"}}
+    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "1.0.0-dev.1"}}
   }
 }
 ```
@@ -499,7 +507,7 @@ An administrator decides it in Control ([section 9](#9-control-access-invocation
     "structuredContent": {"invocationId": "inv-6c1f0e…", "state": "PENDING_APPROVAL"},
     "isError": true,
     "resultType": "complete",
-    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "0.10.0-dev"}}
+    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "olo-toolgate-gateway", "version": "1.0.0-dev.1"}}
   }
 }
 ```
@@ -1300,7 +1308,7 @@ routes exist only in Quickstart. The supervisor accepts only `localhost` or
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/api/quickstart/v1/status` | None | Mode, tenant, readiness, version, database mode |
-| GET | `/api/quickstart/v1/login-hints` | None | Demo login hints, when enabled |
+| GET | `/api/quickstart/v1/login-hints` | None | Demo login hints, when enabled, with the shared agent token named by `TOOLGATE_LOGIN_HINT_AGENT` |
 | POST | `/api/quickstart/v1/login` | None (rate-limited to 10 per minute) | Exchange a password for a 15-minute console JWT. Also sets a session cookie. |
 | GET | `/api/quickstart/v1/session` | Session cookie | Re-issue the JWT from the cookie |
 | POST | `/api/quickstart/v1/logout` | None | Clear the session cookie |
@@ -1330,7 +1338,7 @@ On first login, also send `newPassword` (16–128 characters).
 
 ```json
 // GET /api/quickstart/v1/status
-{"mode": "Quickstart", "tenant": "10000000-0000-4000-8000-000000000001", "nonHa": true, "ready": true, "version": "0.10.0-dev", "passwordRequired": true, "database": "sqlite", "authority": "online"}
+{"mode": "Quickstart", "tenant": "10000000-0000-4000-8000-000000000001", "nonHa": true, "ready": true, "version": "1.0.0-dev.1", "passwordRequired": true, "database": "sqlite", "authority": "online"}
 ```
 
 ---

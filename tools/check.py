@@ -14,6 +14,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +27,9 @@ CI_PARTS = ('python', 'ui', 'browser', 'java', 'rust', 'examples')
 def command(args):
     exe, *rest = args
     if exe == 'gradle':
-        return [str(ROOT/('gradlew.bat' if os.name == 'nt' else 'gradlew')), '--no-daemon', *rest]
+        return [sys.executable,str(ROOT/'tools/ci/gradle_build.py'),
+                '--log-directory',str(ROOT/'build/ci/gradle'/uuid.uuid4().hex),'--',
+                str(ROOT/('gradlew.bat' if os.name == 'nt' else 'gradlew')), '--no-daemon', *rest]
     if exe == 'npm' and os.name == 'nt': exe = 'npm.cmd'
     if DOCKER and exe in ('cargo','php','helm'):
         images = {'cargo':'rust:1.94-bookworm','php':'php:8.2-cli','helm':'alpine/helm:3.17.3'}
@@ -42,9 +45,9 @@ def command(args):
     return [exe,*rest]
 
 
-def run(args, capture=False, expect_failure=False):
+def run(args, capture=False, expect_failure=False, env=None):
     print('+ ' + ' '.join(args), flush=True)
-    result = subprocess.run(command(args), cwd=ROOT, text=True, capture_output=capture or expect_failure)
+    result = subprocess.run(command(args), cwd=ROOT, text=True, encoding='utf-8', capture_output=capture or expect_failure, env=env)
     if expect_failure:
         if result.returncode == 0: raise SystemExit('Expected rejection but command passed: '+args[0])
         print('Expected negative-path rejection verified')
@@ -57,6 +60,10 @@ def run(args, capture=False, expect_failure=False):
 
 def python(*args):
     return run([sys.executable,*args])
+
+
+def java_example_tools(maven=False):
+    return os.name != 'nt' and not DOCKER and shutil.which('bash') and shutil.which('cargo') and (not maven or shutil.which('mvn'))
 
 
 def publication_proof(prebuilt_ui=False):
@@ -81,7 +88,7 @@ def publication_proof(prebuilt_ui=False):
     with zipfile.ZipFile(artifact/f'toolgate-contracts-{version}.jar') as jar:
         if 'io/ololabs/toolgate/contracts/EnterpriseDecision.class' not in jar.namelist(): raise SystemExit('Published generated models missing')
         if 'META-INF/LICENSE' not in jar.namelist(): raise SystemExit('Published license missing')
-    tasks = [f':{service}:build' for service in ('control-plane','marketplace-api','marketplace-worker')]
+    tasks = [f':{service}:build' for service in ('control-plane',)]
     if prebuilt_ui: tasks.insert(0, '-PprebuiltAdminUi=true')
     updates = ['--write-locks'] if os.environ.get('TOOLGATE_UPDATE_LOCKS') == '1' else []
     run(['gradle','-PusePublishedContracts=true',f'-PcontractsRepository={local.as_posix()}','--rerun-tasks',*updates,*tasks])
@@ -109,7 +116,7 @@ def helm_checks():
 def scans(staged_scan=True):
     workflows = [p.relative_to(ROOT).as_posix() for p in sorted((ROOT/'.github/workflows').glob('*.yml'))]
     run(['docker','run','--rm','-v',f'{ROOT.as_posix()}:/work:ro','-w','/work','rhysd/actionlint:1.7.7',*workflows])
-    run(['npm','audit','--audit-level=high'])
+    python('tools/security/npm_audit.py')
     python('-m','pip_audit','-r','tools/requirements.txt')
     python('-m','pip_audit','-r','apps/quickstart/requirements.txt')
     from dependency_licenses import audit
@@ -159,6 +166,13 @@ def main():
         python('tools/quality.py')
         python('-m','unittest','discover','-s','tests/contracts','-v')
         python('-m','unittest','discover','-s','tool-sdk/python-sdk/tests','-v')
+        if not args.contracts_only:
+            python('tools/workflows/check.py')
+            quickstart_path = str(ROOT/'apps/quickstart')
+            inherited_path = os.environ.get('PYTHONPATH')
+            if inherited_path: quickstart_path += os.pathsep + inherited_path
+            run([sys.executable,'-m','unittest','discover','-s','tests/quickstart','-v'],
+                env=dict(os.environ, PYTHONPATH=quickstart_path))
     if args.ci_common and part('ui'):
         run(['npm','ci','--ignore-scripts'])
         run(['npm','run','contracts:check'])
@@ -180,6 +194,7 @@ def main():
             os.environ.update({name:db[name] for name in old})
             try:
                 run(['gradle',*(['-PprebuiltAdminUi=true'] if args.ci_common else []),'projects','javaCheck','build'])
+                if args.ci_common: python('tools/ci/production_build.py', 'capture-java', '--profile', 'prod')
                 publication_proof(prebuilt_ui=args.ci_common)
                 if not args.ci_common: run(['gradle',':control-plane:enterpriseTest'])
                 python('tools/enterprise/custody.py')
@@ -193,10 +208,12 @@ def main():
         run(['cargo','clippy','--workspace','--all-targets','--locked','--','-D','warnings'])
     if part('examples'):
         # The Java SDK's Gradle and Maven plugins on a sample project, end to end through toolgate pack.
-        if os.name != 'nt' and not DOCKER and shutil.which('mvn') and shutil.which('cargo'): run(['bash','tool-sdk/java-sdk/e2e/run.sh'])
+        if java_example_tools(maven=True): run(['bash','tool-sdk/java-sdk/e2e/run.sh'])
+        elif args.ci_common: raise SystemExit('Java SDK gate requires bash, Maven and native Cargo')
         else: print('Skipping the Java SDK plugin end-to-end run: it needs bash, mvn and a local cargo')
         # The Java example tool packages under examples/java-tools and examples/mocked-tools: tests, @Examples, packs, and each fat jar answering tools/list.
-        if os.name != 'nt' and not DOCKER and shutil.which('cargo'): run(['bash','examples/run-java-examples.sh'])
+        if java_example_tools(): run(['bash','examples/run-java-examples.sh'])
+        elif args.ci_common: raise SystemExit('Java example gate requires bash and native Cargo')
         else: print('Skipping the Java example tools: they need bash and a local cargo')
     if not args.ci_common:
         run(['npm','ci','--ignore-scripts'])

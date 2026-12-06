@@ -4,6 +4,7 @@
 //! tool protocol v2, the one protocol every executor speaks (ADR 026, ADR 027).
 pub mod adapters;
 pub mod engine;
+mod native_files;
 use crate::{contracts::Contracts, transport::Call, Failure, Result};
 use olo_toolgate_contracts::*;
 use serde::{Deserialize, Serialize};
@@ -22,20 +23,44 @@ use std::{
 /// over the device's own mTLS identity (`remote.rs`). Local command-line or IPC calls are refused.
 pub struct RelayOnly;
 impl AuthorizationPort for RelayOnly {
+    fn revoked(&self) -> Call<'_, ()> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
     fn authorize(&self, _request: AuthorizationRequest) -> Call<'_, ()> {
         Box::pin(async { Err(Failure::Unauthorized) })
     }
-    fn authorize_bound(&self, _request: AuthorizationRequest) -> Call<'_, Option<u64>> {
+    fn authorize_bound(&self, _request: AuthorizationRequest) -> Call<'_, u64> {
         Box::pin(async { Err(Failure::Unauthorized) })
     }
 }
 
 pub trait AuthorizationPort: Send + Sync {
+    fn file_effect_begin(
+        &self,
+        _intent: olo_toolgate_contracts::v2::NativeFileIntent,
+        _ordinal: u64,
+    ) -> Call<'_, olo_toolgate_contracts::v2::NativeFileEffectGrant> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    fn file_effect_receipt(
+        &self,
+        _grant: olo_toolgate_contracts::v2::NativeFileEffectGrant,
+        _before: Option<String>,
+        _after: String,
+    ) -> Call<'_, ()> {
+        Box::pin(async { Err(Failure::Unsupported) })
+    }
+    /// Completes only when current execution authority ends; unsupported supervision must fail closed.
+    fn revoked(&self) -> Call<'_, ()>;
     fn authorize(&self, request: AuthorizationRequest) -> Call<'_, ()>;
     /// Managed execution needs the consumed permit's deadline. An adapter that
     /// cannot provide bounded authorization is unsupported, never implicitly ALLOW.
-    fn authorize_bound(&self, _request: AuthorizationRequest) -> Call<'_, Option<u64>> {
+    fn authorize_bound(&self, _request: AuthorizationRequest) -> Call<'_, u64> {
         Box::pin(async { Err(Failure::Unsupported) })
+    }
+    /// The trace context of the call just authorized (ADR 031). Only a relayed call carries one.
+    fn trace(&self) -> crate::trace::RunTrace {
+        crate::trace::RunTrace::default()
     }
     fn complete(
         &self,
@@ -44,6 +69,30 @@ pub trait AuthorizationPort: Send + Sync {
     ) -> Call<'_, ()> {
         Box::pin(async { Ok(()) })
     }
+}
+
+/// Validate the current native T5 response before using its frozen scope or authority.
+pub(crate) fn accepted_native(
+    accepted: &olo_toolgate_contracts::v2::NativePermitConsumed,
+    expected: &EnterpriseInvocation,
+) -> Result<()> {
+    let next = &accepted.invocation;
+    let scope = &accepted.kill_scope;
+    if next.id != expected.id
+        || next.evaluation != expected.evaluation
+        || next.state != EnterpriseInvocationState::Executing
+        || next.revision != expected.revision + 1
+        || next.reserved_nonce.as_deref() != Some(accepted.fencing_token.as_str())
+        || expected.reserved_nonce.as_deref() != Some(accepted.fencing_token.as_str())
+        || accepted.authorization_epoch < expected.authorization_epoch
+        || accepted.lease_expires_at_unix_ms <= crate::now()
+        || accepted.lease_expires_at_unix_ms > next.expires_at_unix_ms
+        || scope.tool_id != expected.evaluation.tool_id
+        || scope.package_digest != format!("sha256:{}", expected.evaluation.package_digest)
+    {
+        return Err(Failure::Unauthorized);
+    }
+    Ok(())
 }
 
 /// Brokered device-file operations one invocation may make.
@@ -93,6 +142,7 @@ fn device_broker(
     access: Option<&LocalFileAccess>,
     arguments: &BTreeMap<String, Value>,
     calls: &AtomicUsize,
+    session: Option<&native_files::BrokerSession>,
     line: &[u8],
 ) -> Option<Vec<u8>> {
     let frame: Value = serde_json::from_slice(line).ok()?;
@@ -106,7 +156,8 @@ fn device_broker(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let answer = (|| -> std::result::Result<Value, &'static str> {
-        if calls.fetch_add(1, Ordering::SeqCst) >= MAX_FILE_CALLS {
+        let ordinal = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if ordinal > MAX_FILE_CALLS {
             return Err("too many file operations for one invocation");
         }
         if !operation.starts_with("FILES_") {
@@ -131,6 +182,13 @@ fn device_broker(
         };
         let refused = |_: Failure| "the device refused the file operation";
         let area = area.lock().map_err(|_| "the files area is unavailable")?;
+        if write {
+            if let Some(session) = session {
+                return session
+                    .apply(&area, operation, &request, arguments, ordinal)
+                    .map_err(refused);
+            }
+        }
         Ok(match operation {
             "FILES_LIST" => json!({"paths": area.list().map_err(refused)?}),
             "FILES_READ" => {
@@ -171,6 +229,45 @@ fn device_broker(
     serde_json::to_vec(&response).ok()
 }
 
+/// The device files broker of a trigger (ADR 058): read-only (`FILES_LIST`, `FILES_READ`, `FILES_INFO`), as the signed
+/// registration grants, and a read only names a file the area lists. A trigger has no invocation arguments to bind
+/// paths to, so the area's own listing is the scope.
+pub(crate) fn trigger_broker(
+    area: Option<&Mutex<crate::files::Area>>,
+    access: &LocalFileAccess,
+    line: &[u8],
+) -> Option<Vec<u8>> {
+    let access = match access {
+        LocalFileAccess::None => None,
+        _ => Some(LocalFileAccess::Read),
+    };
+    let listed: BTreeMap<String, Value> = area
+        .and_then(|area| area.lock().ok().and_then(|area| area.list().ok()))
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| (i.to_string(), Value::String(path)))
+        .collect();
+    device_broker(
+        area,
+        access.as_ref(),
+        &listed,
+        &AtomicUsize::new(0),
+        None,
+        line,
+    )
+}
+
+/// What the trigger runner needs from the current execution manager: the sandbox, runtimes, signed trigger
+/// registrations and the files area.
+#[derive(Clone)]
+pub struct TriggerContext {
+    pub engine: Arc<dyn engine::SandboxPort>,
+    pub runtimes: Vec<ManagedRuntime>,
+    pub triggers: Vec<olo_toolgate_contracts::FleetTriggerRegistration>,
+    pub files: Option<Arc<Mutex<crate::files::Area>>>,
+}
+
 /// Bytes a v2 ToolInput envelope may add to the arguments the registration bounds.
 const SDK_ENVELOPE_BYTES: u64 = 4096;
 /// A relayed call is started only with this much of its deadline left. Like a Tool Host run, the run itself is bounded
@@ -185,6 +282,7 @@ fn sdk_input(
     request_id: &str,
     arguments: &BTreeMap<String, serde_json::Value>,
     deadline_unix_ms: u64,
+    trace: crate::trace::RunTrace,
 ) -> Result<(Vec<u8>, LocalRuntimeLimits)> {
     let input = olo_toolgate_contracts::v2::ToolInput {
         protocol_version: 2,
@@ -204,8 +302,9 @@ fn sdk_input(
         deadline_unix_ms,
         idempotency_key: None,
         catalog_revision: "device".into(),
-        traceparent: None,
+        traceparent: trace.traceparent,
         fencing_token: None,
+        execution_context: trace.context,
     };
     let mut bytes = serde_json::to_vec(&input).map_err(|_| Failure::Validation)?;
     if bytes.len() as u64
@@ -309,6 +408,9 @@ pub struct Settings {
     pub pull_timeout_seconds: u64,
     pub runtimes: Vec<ManagedRuntime>,
     pub tools: Vec<LocalToolRegistration>,
+    /// Trigger exports of released packages (ADR 058), from the signed release only, never local configuration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<olo_toolgate_contracts::FleetTriggerRegistration>,
     /// The device files area the broker serves to registrations that grant file access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<crate::files::Settings>,
@@ -316,9 +418,10 @@ pub struct Settings {
 impl Settings {
     /// Configuration is local administrator deployment trust, never an IPC upload.
     pub fn validate(&self) -> Result<()> {
-        if (self.runtimes.is_empty() && !self.tools.is_empty())
+        if (self.runtimes.is_empty() && !(self.tools.is_empty() && self.triggers.is_empty()))
             || self.runtimes.len() > 16
             || self.tools.len() > 32
+            || self.triggers.len() > 32
             || !self.state_directory.is_absolute()
             || !self.engine_path.is_absolute()
             || !(5..=180).contains(&self.pull_timeout_seconds)
@@ -359,6 +462,21 @@ impl Settings {
             adapters::invocation_arguments(kind, tool)?;
             closed_schema(&tool.input_schema)?;
             closed_schema(&tool.output_schema)?;
+        }
+        let mut triggers = BTreeSet::new();
+        for trigger in &self.triggers {
+            contracts.encode("FleetTriggerRegistration", trigger)?;
+            let runtime = self
+                .runtimes
+                .iter()
+                .find(|r| r.id == trigger.runtime_id)
+                .ok_or(Failure::Validation)?;
+            if !triggers.insert(trigger.trigger_id.as_str())
+                || tools.contains(trigger.trigger_id.as_str())
+            {
+                return Err(Failure::Validation);
+            }
+            adapters::trigger_arguments(&runtime.kind, &trigger.entry_point, 512)?;
         }
         Ok(())
     }
@@ -410,6 +528,14 @@ pub struct Manager {
 impl Manager {
     pub(crate) fn settings(&self) -> Settings {
         self.settings.clone()
+    }
+    pub fn trigger_context(&self) -> TriggerContext {
+        TriggerContext {
+            engine: self.engine.clone(),
+            runtimes: self.settings.runtimes.clone(),
+            triggers: self.settings.triggers.clone(),
+            files: self.files.clone(),
+        }
     }
     pub fn catalog(&self) -> Vec<LocalToolInfo> {
         self.settings
@@ -596,6 +722,7 @@ impl Manager {
             &invocation.request_id,
             &invocation.arguments,
             crate::now().saturating_add(tool.limits.timeout_ms),
+            crate::trace::RunTrace::default(),
         )?;
         let command = adapters::invocation_arguments(&runtime.kind, &tool)?;
         // A self-test never sees or changes the user's files: a tool with file access gets a new, empty area
@@ -616,7 +743,14 @@ impl Manager {
         let arguments = invocation.arguments.clone();
         let access = tool.file_access.clone();
         let broker = move |line: &[u8]| {
-            device_broker(files.as_deref(), access.as_ref(), &arguments, &calls, line)
+            device_broker(
+                files.as_deref(),
+                access.as_ref(),
+                &arguments,
+                &calls,
+                None,
+                line,
+            )
         };
         let output = self
             .engine
@@ -692,7 +826,7 @@ impl Manager {
                 arguments,
             })
             .await?;
-        let deadline = permit_deadline.unwrap_or(valid_until).min(valid_until);
+        let deadline = permit_deadline.min(valid_until);
         if crate::now().saturating_add(MIN_RUN_MS) >= deadline {
             return Err(Failure::Expired);
         }
@@ -702,21 +836,43 @@ impl Manager {
             &invocation.request_id,
             &invocation.arguments,
             deadline,
+            self.authorization.trace(),
         )?;
         let files = self.files.clone();
         let calls = AtomicUsize::new(0);
         let arguments = invocation.arguments.clone();
         let access = tool.file_access.clone();
-        let broker = move |line: &[u8]| {
-            device_broker(files.as_deref(), access.as_ref(), &arguments, &calls, line)
+        let session = native_files::BrokerSession {
+            owner: self.authorization.clone(),
+            uncertain: std::sync::atomic::AtomicBool::new(false),
         };
-        let data = tokio::time::timeout(
+        let broker = move |line: &[u8]| {
+            device_broker(
+                files.as_deref(),
+                access.as_ref(),
+                &arguments,
+                &calls,
+                Some(&session),
+                line,
+            )
+        };
+        let execution = tokio::time::timeout(
             std::time::Duration::from_millis(deadline.saturating_sub(crate::now())),
             self.engine
                 .run(&runtime.image, &command, &input, &limits, &broker),
-        )
-        .await
-        .map_err(|_| Failure::Expired)??;
+        );
+        let result = tokio::select! {
+            biased;
+            ended=self.authorization.revoked()=>Err(ended.err().unwrap_or(Failure::Revoked)),
+            result=execution=>result.map_err(|_|Failure::Expired).and_then(|result|result),
+        };
+        let data = match result {
+            Ok(data) => data,
+            Err(failure) => {
+                self.engine.recover().await?;
+                return Err(failure);
+            }
+        };
         self.frames = run_frames(&data.stdout);
         let output = sdk_output(&data.stdout, &invocation.request_id)?;
         if output.request_id != invocation.request_id

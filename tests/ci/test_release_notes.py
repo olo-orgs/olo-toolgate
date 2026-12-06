@@ -33,13 +33,55 @@ class ReleaseNotesTests(unittest.TestCase):
 
     def test_repository_collection_is_valid(self):
         version, fragments = notes.load(notes.ROOT)
-        self.assertEqual(version, 'v0.1.0-beta.1')
+        expected = 'v'+json.loads((notes.ROOT/'release.json').read_text())['version'] if (notes.ROOT/'release.json').is_file() else json.loads((notes.ROOT/'.changes/config.json').read_text(encoding='utf-8'))['version']
+        self.assertEqual(version, expected)
         self.assertTrue(fragments)
+
+    def test_series_contributions_follow_beta_rc_stable_and_patch_releases(self):
+        series = self.root/'.changes/v1.0'
+        series.mkdir()
+        (series/'2-series.yaml').write_text(yaml.safe_dump(self.document))
+        for version in ('v1.0.0-beta.1', 'v1.0.0-rc.1', 'v1.0.0', 'v1.0.1'):
+            with self.subTest(version=version):
+                selected, fragments = notes.load(self.root, version)
+                self.assertEqual(selected, version)
+                self.assertEqual(len(fragments), 1)
+                self.assertIn('.changes/v1.0/', fragments[0]['file'])
+        with self.assertRaises(ValueError):
+            notes.load(self.root, 'v1.1.0')
+        exact = self.root/'.changes/v1.0.0-beta.1'
+        exact.mkdir()
+        (exact/'3-exact.yaml').write_text(yaml.safe_dump(self.document))
+        self.assertEqual(len(notes.load(self.root, 'v1.0.0-beta.1')[1]), 2)
+        (self.root/'release.json').write_text(json.dumps(dict(version='1.0.0-beta.1')))
+        notes.generate(self.root, self.output)
+        manifest = json.loads((self.output/'contributors.json').read_text())
+        self.assertEqual(manifest['version'], 'v1.0.0-beta.1')
+        self.assertEqual(len(manifest['fragments']), 2)
+
+    def test_main_authoring_and_development_use_the_main_collection(self):
+        staging = self.root/'.changes/main'
+        staging.mkdir()
+        (staging/'1-main.yaml').write_text(yaml.safe_dump(dict(self.document,
+            contributor=dict(name='Main contributor'))), encoding='utf-8')
+        (self.root/'.changes/config.json').write_text(json.dumps(dict(version='main')))
+        self.assertEqual(notes.load(self.root)[0], 'main')
+        self.assertEqual(notes.load(self.root)[1][0]['contributor']['name'], 'Main contributor')
+        for channel, branch in (('Development', 'main'), ('Development', 'feature/work'), ('Dev', 'main')):
+            with self.subTest(channel=channel, branch=branch):
+                (self.root/'release.json').write_text(json.dumps(dict(version='0.1.0-dev.1', channel=channel,
+                                                                      sourceBranch=branch)))
+                version, fragments = notes.load(self.root)
+                self.assertEqual(version, 'v0.1.0-dev.1')
+                self.assertEqual([item['contributor']['name'] for item in fragments], ['Main contributor'])
+        (self.root/'release.json').write_text(json.dumps(dict(version='0.1.0-beta.1', channel='Beta',
+                                                              sourceBranch='release/0.1.x')))
+        self.assertEqual(notes.load(self.root)[1][0]['contributor']['name'], 'Contributor')
 
     def test_accumulation_numeric_order_unicode_and_repeatable_bytes(self):
         self.write('10-last.yml')
         second = copy.deepcopy(self.document)
-        second['contributor']['name'] = 'Zoë'
+        second['contributor']['name'] = 'ZoÃ«'
         second['changes'].insert(0, dict(type='breaking', summary='Review compatibility.'))
         self.write('2-second.yaml', second)
         baseline = (self.root/'RELEASE-NOTES.md').read_bytes()
@@ -52,7 +94,7 @@ class ReleaseNotesTests(unittest.TestCase):
                          ['1-contributor.yaml', '2-second.yaml', '10-last.yml'])
         rendered = first['RELEASE-NOTES.md'].decode()
         self.assertIn('Existing compatibility warnings.', rendered)
-        self.assertIn('Zoë', rendered)
+        self.assertIn('ZoÃ«', rendered)
         self.assertLess(rendered.index('### Breaking'), rendered.index('### Fixed'))
         self.assertEqual(baseline, (self.root/'RELEASE-NOTES.md').read_bytes())
         self.assertEqual(len(list(self.folder.iterdir())), 3)
@@ -201,18 +243,20 @@ class ReleaseNotesTests(unittest.TestCase):
         info = dict(sourceCommit='a'*40)
         destination = self.root/'overlay'
         with patch.object(development_source.prepare, 'run', side_effect=['a'*40, '', '']), \
-                patch.object(development_source.prepare, 'stamp_versions'):
+                patch.object(development_source.prepare, 'stamp_versions', side_effect=lambda root, info: (root/'release.json').write_text(json.dumps(dict(version=self.version[1:], channel='Development')))):
             development_source.overlay(self.root, destination, info)
+        self.assertTrue((destination/'release.json').is_file())
         self.assertIn('Contributor', (destination/'release-notes/RELEASE-NOTES.md').read_text())
         self.assertEqual(json.loads((destination/'release-notes/contributors.json').read_text())['version'], self.version)
 
     def test_prepared_collection_includes_contributors_before_bundle_checksums(self):
-        info = dict(version='0.1.0-beta.42', commit='a'*40, sourceCommit='b'*40, buildRun='123')
+        info = dict(version='0.1.0-beta.42', branch='release/0.x', commit='a'*40, sourceCommit='b'*40,
+                    buildRun='123')
         foundation = self.root/'build/release-evidence/foundation/build/release'
         foundation.mkdir(parents=True)
         version = info['version']
         names = {'release.json', 'sbom.cdx.json', 'compatibility.json', 'LICENSE', 'NOTICE.md', 'RELEASE-NOTES.md',
-                 f'olo-toolgate-{version}.tgz', f'olo-toolgate-contracts-{version}.tar.gz',
+                 f'olo-toolgate-{version}.tgz', f'olo-{version}.tgz', f'olo-device-{version}.tgz', f'olo-toolgate-contracts-{version}.tar.gz',
                  f'olo-toolgate-contracts-{version}.crate', f'olo-toolgate-contracts-php-{version}.zip',
                  f'olo-labs-toolgate-contracts-{version}.tgz'}
         names.update(f'toolgate-contracts-{version}{s}' for s in ('.jar', '-sources.jar', '-javadoc.jar', '.pom', '.module'))
@@ -230,6 +274,7 @@ class ReleaseNotesTests(unittest.TestCase):
                 patch.object(pipeline, 'verify_run', return_value=dict(head_sha='c'*40)), \
                 patch.object(pipeline, 'run'), patch.object(pipeline, 'verified_files', return_value=names), \
                 patch.object(pipeline, 'verify_packages'), patch.object(pipeline, 'validate_bundle'), \
+                patch('tools.release.isolated_images.collect'), \
                 patch.object(pipeline, 'IMAGES', {}), patch.dict('os.environ', GITHUB_REPOSITORY='olo-labs/olo-toolgate'):
             pipeline.collect(self.root)
         assets = output/'assets'

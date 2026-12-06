@@ -144,7 +144,7 @@ Do not assume an absent log file means no requests occurred.
 
 | Symptom | Check and recovery |
 |---|---|
-| UI unavailable | Correct `/console/` origin, Control pod readiness, ingress/TLS and NetworkPolicy; `make dev` does not start the UI |
+| UI unavailable | Correct `/console/` origin, Control pod readiness, ingress/TLS and NetworkPolicy; the contributor `make dev` serves the console at `http://127.0.0.1:8080/console/` |
 | UI/API 401 | Token expiry, signed claims, issuer/audience, mounted RSA public key and UTC clock; obtain a fresh IdP token |
 | API 403 | Tenant, dedicated role and enabled directory user; admin alone does not authorize approval or enrollment |
 | API 409 | Refresh authoritative revision/state, references, quota and idempotency scope; a spent approval cannot be replayed |
@@ -167,7 +167,7 @@ permit consumption or path custody. A Gateway restart begins with EMPTY in bundl
 mode; it does not load a trusted disk cache. A Helm rollback does not rewind
 database history or policy sequence. Use the
 [bundle recovery procedures](../control-plane/policy-bundles.md) and
-[database upgrade/recovery guide](../control-plane/upgrades.md).
+[database upgrade/recovery guide](../architecture/compatibility.md).
 
 ## Verify a fix
 

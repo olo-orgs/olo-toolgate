@@ -9,6 +9,15 @@ import type {RemoteToolPage,RemoteToolInspection,GroupMembership,ControlSnapshot
 import {pendingOperations,type ConfigurationFile,type EnrollmentLookup,type ImportIdentityOptions,type PendingServerSettings,type PendingServerSettingsPatch,type ReauthorizedWorkload,type ReviewPolicy} from './pendingContracts';
 
 /** Marketplace display records as Control passes them through (marketplace docs/api.md), with Control's verdict. */
+export type TenantAnalyticsOverview = {
+  tenantId:string; mode:'NONE'|'BASIC'|'DETAILED';
+  series:import('@olo-labs/toolgate-contracts/v2').InsightsSeries;
+  tools:import('@olo-labs/toolgate-contracts/v2').InsightsSeries;
+  invocations?:import('@olo-labs/toolgate-contracts/v2').InsightsInvocationPage|null;
+  /** Control-derived evidence grades (ADR 060), separate from Gateway-recorded call states. */
+  evidence:{grades:Record<import('@olo-labs/toolgate-contracts').EnterpriseOutcomeGrade,number>;coverage:Record<import('@olo-labs/toolgate-contracts').EnterpriseExecutionCoverage,number>;
+    fencedEffects:number;unfencedEffects:number;operations:number;truncated:boolean};
+};
 export type MarketplaceVerdict = { readonly compatible: boolean; readonly reasons: readonly string[] };
 export type MarketplacePublisherSummary = { readonly slug: string; readonly displayName: string; readonly organization?: string | null; readonly avatarMediaId?: string | null; readonly profileUrl?: string | null };
 export type MarketplaceItem = { readonly packageId: string; readonly version: string; readonly title: string; readonly summary: string; readonly category?: string; readonly tags?: readonly string[]; readonly runtime?: string; readonly iconMediaId?: string | null; readonly publisher: MarketplacePublisherSummary; readonly control?: MarketplaceVerdict };
@@ -73,6 +82,36 @@ async function readBody(response: Response): Promise<unknown> {
  */
 export class ConfigurationPending extends Error {constructor(readonly changeId:string){super('Draft created. Review its impact, submit it for independent approval, then apply the reviewed change.');}}
 export class ControlClient {
+  publishedWorkflows(after?: string, signal?: AbortSignal): Promise<readonly {profileId:string;digest:string;generation:number}[]> {
+    const query = new URLSearchParams({limit:'50'});
+    if(after) query.set('afterProfileId',after);
+    return this.send(operations.listPublishedWorkflows,{query,signal});
+  }
+  publishedWorkflow(profileId:string,digest:string,signal?:AbortSignal):Promise<Record<string,unknown[]>> {
+    return this.send(operations.getPublishedWorkflow,{params:{profileId,digest},signal});
+  }
+  async workflowProfiles(after?:Pick<import('@olo-labs/toolgate-contracts/v2').WorkflowProfileStatus,'profileId'|'profileDigest'>,signal?:AbortSignal):Promise<readonly import('@olo-labs/toolgate-contracts/v2').WorkflowProfileStatus[]>{const query=new URLSearchParams({limit:'50'});if(after){query.set('afterProfileId',after.profileId);query.set('afterDigest',after.profileDigest);}const page=await this.send<readonly import('@olo-labs/toolgate-contracts/v2').WorkflowProfileStatus[]>(operations.listWorkflowProfiles,{query,signal});if(!Array.isArray(page))throw new ApiError(502,'INVALID_RESPONSE');return page;}
+  startWorkflowRun(profileId:string,workflowId:string,body:import('@olo-labs/toolgate-contracts/v2').WorkflowRunStartRequest,key:string):Promise<import('@olo-labs/toolgate-contracts/v2').WorkflowRunStartReceipt>{return this.send(operations.startWorkflowRun,{params:{profileId,workflowId},body,key});}
+  workflowRun(runId:string,signal?:AbortSignal):Promise<{runId:string;workflowId:string;workflowVersionId:string;profileDigest:string;state:string;message:string;outcome:{result:unknown;code?:string|null}|null}>{return this.send(operations.getWorkflowRunResult,{params:{runId},signal});}
+  workflowRunProgress(runId:string,after:number,signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts/v2').WorkflowRunProgressPage>{return this.send(operations.getWorkflowRunProgress,{params:{runId},query:new URLSearchParams({after:String(after)}),signal});}
+  stageWorkflowProfile(body:import('@olo-labs/toolgate-contracts/v2').DeploymentProfile):Promise<import('@olo-labs/toolgate-contracts/v2').WorkflowProfileStatus>{return this.send(operations.stageWorkflowProfile,{body});}
+  workflowProfileDocument(profileId:string,digest:string):Promise<import('@olo-labs/toolgate-contracts/v2').DeploymentProfile>{return this.send(operations.getWorkflowProfileDocument,{params:{profileId,digest}});}
+  workflowProfileStatus(profileId:string,digest:string,signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts/v2').WorkflowProfileStatus>{return this.send(operations.getWorkflowProfileRevision,{params:{profileId,digest},signal});}
+  async workflowProfileDiagnostics(profileId:string,digest:string,signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts/v2').WorkflowProfileDiagnostics>{
+    const result=await this.send<import('@olo-labs/toolgate-contracts/v2').WorkflowProfileDiagnostics>(operations.getWorkflowProfileDiagnostics,{params:{profileId,digest},signal});
+    if(!result||!Array.isArray(result.blockers)||result.blockers.length>128||result.blockers.some(item=>typeof item!=='string'||!item.length||item.length>512))throw new ApiError(502,'INVALID_RESPONSE');
+    return result;
+  }
+  reviewWorkflowProfile(profileId:string,profileDigest:string):Promise<import('@olo-labs/toolgate-contracts/v2').WorkflowProfileStatus>{return this.send(operations.reviewWorkflowProfile,{params:{profileId},body:{profileDigest}});}
+  provisionWorkflowProfile(profileId:string,profileDigest:string):Promise<import('@olo-labs/toolgate-contracts/v2').ProvisioningStatus>{return this.send(operations.provisionWorkflowProfile,{params:{profileId},body:{profileDigest}});}
+  prepareWorkflowGraphs(profileId:string,profileDigest:string,expectedGeneration:number):Promise<readonly import('@olo-labs/toolgate-contracts/v2').WorkflowGraphBuildResult[]>{return this.send(operations.prepareWorkflowGraphs,{params:{profileId},body:{profileDigest,expectedGeneration}});}
+  publishWorkflowProfile(profileId:string,profileDigest:string,expectedGeneration:number):Promise<import('@olo-labs/toolgate-contracts/v2').WorkflowProfileStatus>{return this.send(operations.publishWorkflowProfile,{params:{profileId},body:{profileDigest,expectedGeneration}});}
+  killOverview(signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts/v2').KillOverview>{return this.send(operations.killDeliveryOverview,{signal});}
+  killProposals(after?:string,signal?:AbortSignal):Promise<readonly import('@olo-labs/toolgate-contracts/v2').KillProposal[]>{const query=new URLSearchParams({limit:'50'});if(after)query.set('after',after);return this.send(operations.listKillProposals,{query,signal});}
+  killProposal(id:string,signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts/v2').KillProposal>{return this.send(operations.getKillProposal,{id,signal});}
+  proposeKill(body:import('@olo-labs/toolgate-contracts/v2').KillRequest,key:string):Promise<import('@olo-labs/toolgate-contracts/v2').KillProposal>{return this.send(operations.proposeKill,{body,key});}
+  proposeKillRecovery(body:import('@olo-labs/toolgate-contracts/v2').RecoveryRequest,key:string):Promise<import('@olo-labs/toolgate-contracts/v2').KillProposal>{return this.send(operations.proposeKillRecovery,{body,key});}
+  reviewKill(id:string,body:import('@olo-labs/toolgate-contracts/v2').KillProposalDecision,key:string):Promise<import('@olo-labs/toolgate-contracts/v2').KillProposal>{return this.send(operations.reviewKillProposal,{id,body,key});}
   invocations(after?:string,signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts').EnterpriseInvocationPage>{const query=new URLSearchParams({limit:'50'});if(after)query.set('after',after);return this.send(operations.listEnterpriseInvocations,{query,signal});}
   proposeOutcome(id:string,body:import('@olo-labs/toolgate-contracts').EnterpriseReconciliationRequest,key:string):Promise<import('@olo-labs/toolgate-contracts').EnterpriseReconciliation>{return this.send(operations.proposeOutcomeReconciliation,{id,body,key});}
   outcomeReconciliation(id:string):Promise<import('@olo-labs/toolgate-contracts').EnterpriseReconciliation>{return this.send(operations.getOutcomeReconciliation,{id});}
@@ -98,7 +137,7 @@ export class ControlClient {
   }
   dispose(): void { this.token = ''; this.lifetime.abort(); }
 
-  private async send<T>(operation: Operation, options: { id?: string; params?: Record<string, string>; query?: URLSearchParams; body?: unknown; raw?: Blob; revision?: number; key?: string; signal?: AbortSignal; contentType?: string; timeoutMs?: number } = {}): Promise<T> {
+  private async send<T>(operation: Operation, options: { id?: string; params?: Record<string, string>; query?: URLSearchParams; body?: unknown; raw?: Blob; revision?: number; etag?: string; key?: string; signal?: AbortSignal; contentType?: string; timeoutMs?: number } = {}): Promise<T> {
     if (this.lifetime.signal.aborted) throw new DOMException('Session ended', 'AbortError');
     const timeout = AbortSignal.timeout(options.timeoutMs ?? 15000);
     const signal = AbortSignal.any([this.lifetime.signal, timeout, ...(options.signal ? [options.signal] : [])]);
@@ -106,7 +145,8 @@ export class ControlClient {
     const headers = new Headers({ Accept: 'application/json', Authorization: `Bearer ${this.token}` });
     if (options.body !== undefined || options.raw) headers.set('Content-Type', options.contentType ?? 'application/json');
     if (options.key) headers.set('Idempotency-Key', options.key);
-    if (options.revision !== undefined) headers.set('If-Match', `"${options.revision}"`);
+    if (options.etag !== undefined) headers.set('If-Match', options.etag);
+    else if (options.revision !== undefined) headers.set('If-Match', `"${options.revision}"`);
     let response: Response;
     try {
       response = await this.transport(path + (options.query ? `?${options.query}` : ''), {
@@ -132,10 +172,37 @@ export class ControlClient {
     }
   }
 
+  triggerInstances(assignment:string,signal?:AbortSignal,pageToken?:string):Promise<import('@olo-labs/toolgate-contracts/v2').TriggerInstancePage>{
+    const query=new URLSearchParams({assignment});
+    if(pageToken)query.set('pageToken',pageToken);
+    return this.send(operations.listTriggerInstances,{signal,query});
+  }
+  triggerAssignmentAction(name:string,etag:string,body:unknown):Promise<unknown>{
+    return this.send(operations.actOnTriggerAssignment,{params:{name},etag,body});
+  }
+  rollbackTriggerAssignment(name:string,etag:string):Promise<import('@olo-labs/toolgate-contracts/v2').TriggerAssignmentResult>{
+    return this.send(operations.rollbackTriggerAssignment,{params:{name},etag});
+  }
+  triggerStreamTicket(signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts/v2').TriggerStreamTicket>{
+    return this.send(operations.createTriggerStreamTicket,{signal});
+  }
+  triggerSubscriptions(signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts/v2').TriggerSubscriptionPage>{return this.send(operations.listTriggerSubscriptions,{signal});}
+  createTriggerSubscription(body:import('@olo-labs/toolgate-contracts/v2').TriggerSubscriptionCreate,key:string):Promise<import('@olo-labs/toolgate-contracts/v2').TriggerSubscription>{return this.send(operations.createTriggerSubscription,{body,key});}
   serverPackages(signal?:AbortSignal):Promise<PackageVersionPage>{return this.send(operations.listServerPackageVersions,{signal});}
   serverDeployments(signal?:AbortSignal):Promise<PackageDeploymentPage>{return this.send(operations.listServerPackageDeployments,{signal});}
-  /** The exact .tgpkg bytes; Control verifies them before storing anything. */
-  uploadServerPackage(file:Blob):Promise<PackageVersion>{return this.send(operations.uploadServerPackage,{raw:file,contentType:'application/vnd.ololabs.toolgate.package+zip',timeoutMs:120000});}
+  /** The exact .olotool bytes; Control verifies them before storing anything. */
+  uploadServerPackage(file:Blob):Promise<PackageVersion>{if(file instanceof File&&!file.name.endsWith('.olotool'))throw new ApiError(400,'PACKAGE_EXTENSION');return this.send(operations.uploadServerPackage,{raw:file,contentType:'application/vnd.ololabs.toolgate.package+zip',timeoutMs:120000});}
+  async exportServerPackage(digest:string):Promise<Uint8Array>{
+    if(!/^sha256:[a-f0-9]{64}$/.test(digest))throw new ApiError(400,'PACKAGE_DIGEST');
+    const signal=AbortSignal.any([this.lifetime.signal,AbortSignal.timeout(120000)]);
+    const response=await this.transport(operations.exportServerPackage.path.replace('{digest}',encodeURIComponent(digest)),{headers:{Authorization:`Bearer ${this.token}`,Accept:'application/vnd.ololabs.toolgate.package+zip'},signal,credentials:'omit',cache:'no-store',redirect:'error'});
+    if(response.status===401){this.dispose();this.onUnauthorized();}
+    if(!response.ok)throw new ApiError(response.status,'PACKAGE_EXPORT');
+    const reader=response.body?.getReader();if(!reader||!response.headers.get('content-type')?.startsWith('application/vnd.ololabs.toolgate.package+zip')){await reader?.cancel();throw new ApiError(502,'PACKAGE_RESPONSE');}
+    const chunks:Uint8Array[]=[];let length=0;
+    try{while(true){const chunk=await reader.read();if(chunk.done)break;length+=chunk.value.length;if(length>64*1024*1024)throw new ApiError(413,'PACKAGE_LIMIT');chunks.push(chunk.value);}}finally{await reader.cancel();}
+    const result=new Uint8Array(length);let offset=0;for(const chunk of chunks){result.set(chunk,offset);offset+=chunk.length;}return result;
+  }
   deployServerPackage(body:PackageDeploymentRequest):Promise<PackageDeployment>{return this.send(operations.deployServerPackage,{body});}
   mcpServers(signal?:AbortSignal):Promise<McpServerRegistrationPage>{return this.send(operations.listMcpServers,{signal});}
   mcpServer(slug:string,signal?:AbortSignal):Promise<McpServerRegistration>{return this.send(operations.getMcpServer,{params:{slug},signal});}
@@ -192,12 +259,19 @@ export class ControlClient {
   }
   bootstrapAdminUserId?:string;
   private permissionSet=new Set<string>();
+  private publishedWorkflowRead=false;
+  canReadPublishedWorkflows():boolean{return this.publishedWorkflowRead;}
   private permissionVersion=0;
   private permissionListeners=new Set<()=>void>();
   can(permission:string):boolean{return this.permissionSet.has(permission);}
   permissionSnapshot=()=>this.permissionVersion;
   subscribePermissions=(listener:()=>void)=>{this.permissionListeners.add(listener);return()=>{this.permissionListeners.delete(listener);};};
-  async adminSession():Promise<AdminSession>{const session=await this.send<AdminSession>(operations.getAdminSession);this.bootstrapAdminUserId=session.bootstrapAdminUserId;this.permissionSet=new Set(session.permissions??[]);this.permissionVersion++;this.permissionListeners.forEach(listener=>listener());return session;}
+  async adminSession():Promise<AdminSession>{const session=await this.send<AdminSession>(operations.getAdminSession);this.bootstrapAdminUserId=session.bootstrapAdminUserId;this.permissionSet=new Set(session.permissions??[]);this.publishedWorkflowRead=session.canReadPublishedWorkflows===true;this.permissionVersion++;this.permissionListeners.forEach(listener=>listener());return session;}
+  analytics(from:number,to:number,signal?:AbortSignal,tool?:string,after?:string):Promise<TenantAnalyticsOverview>{
+    const query=new URLSearchParams({from:String(from),to:String(to)});
+    if(tool)query.set('tool',tool);if(after)query.set('after',after);
+    return this.send({method:'GET',path:'/api/control/v1/analytics'},{query,signal});
+  }
   audit(cursor:string,signal?:AbortSignal):Promise<ControlAuditPage>{return this.send(operations.listAudit,{query:new URLSearchParams({cursor,limit:'50'}),signal});}
   record<K extends DirectoryKind>(kind:K,id:string):Promise<DirectoryRecords[K]> {return this.send(getOperations[kind],{id});}
   async all<K extends DirectoryKind>(kind:K,signal?:AbortSignal):Promise<DirectoryRecords[K][]> {
@@ -234,7 +308,12 @@ export class ControlClient {
   deleteUser(user: ControlUser, key: string): Promise<void> {
     return this.send(operations.deleteControlUser, { id: user.id, revision: user.revision, key });
   }
+  effectConsent(id:string,signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts/v2').EffectConsentView>{return this.send(operations.getEffectConsent,{id,signal});}
+  approveEffectConsent(id:string,body:import('@olo-labs/toolgate-contracts/v2').EffectConsentApprovalRequest):Promise<import('@olo-labs/toolgate-contracts/v2').EffectConsentView>{return this.send(operations.approveEffectConsent,{id,body});}
+  revokeEffectConsent(id:string,body:import('@olo-labs/toolgate-contracts/v2').EffectConsentApprovalRequest):Promise<import('@olo-labs/toolgate-contracts/v2').EffectConsentView>{return this.send(operations.revokeEffectConsent,{id,body});}
   invocation(id:string,signal?:AbortSignal):Promise<import("@olo-labs/toolgate-contracts").EnterpriseInvocation>{return this.send(operations.getEnterpriseInvocation,{id,signal});}
+  operationHistory(id:string,cursor?:string,signal?:AbortSignal):Promise<import("@olo-labs/toolgate-contracts").EnterpriseOperationHistoryPage>{const query=new URLSearchParams({limit:'50'});if(cursor)query.set('cursor',cursor);return this.send(operations.getEnterpriseOperationHistory,{id,query,signal});}
+  operationEvidence(after?:string,signal?:AbortSignal):Promise<import("@olo-labs/toolgate-contracts").EnterpriseOperationEvidenceExportPage>{const query=new URLSearchParams({limit:'100'});if(after)query.set('after',after);return this.send(operations.exportOperationEvidence,{query,signal});}
   cancelInvocation(id:string,revision:number):Promise<import("@olo-labs/toolgate-contracts").EnterpriseInvocation>{return this.send(operations.cancelEnterpriseInvocation,{id,revision});}
   approvals(cursor?: string, signal?: AbortSignal): Promise<EnterpriseApprovalPage> {
     const query = new URLSearchParams({ limit: '50' }); if (cursor) query.set('cursor', cursor);
@@ -246,6 +325,14 @@ export class ControlClient {
   }
   pendingEnrollments(signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts').EndpointEnrollmentPage>{return this.send(operations.listEndpointEnrollments,{signal});}
   managedDevices(signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts').EndpointManagedDevicePage>{return this.send(operations.listEndpointDevices,{signal});}
+  triggerDefinitions({deviceId,pageToken,signal}:{deviceId?:string;pageToken?:string;signal?:AbortSignal}={}):Promise<import('@olo-labs/toolgate-contracts/v2').TriggerDefinitionPage>{
+    const query = new URLSearchParams();
+    if(deviceId)query.set('deviceId',deviceId);
+    if(pageToken)query.set('pageToken',pageToken);
+    return this.send(operations.listTriggerDefinitions,{query:query.size?query:undefined,signal});
+  }
+  triggerAssignments(pageToken?:string,signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts/v2').TriggerAssignmentPage>{return this.send(operations.listTriggerAssignments,{query:pageToken?new URLSearchParams({pageToken}):undefined,signal});}
+  createTriggerAssignment(body:import('@olo-labs/toolgate-contracts/v2').TriggerAssignmentCreate,key:string):Promise<import('@olo-labs/toolgate-contracts/v2').TriggerAssignmentResult>{return this.send(operations.createTriggerAssignment,{body,key});}
   managedDeviceDeployments(signal?:AbortSignal):Promise<import('@olo-labs/toolgate-contracts').EndpointManagedDeviceDeploymentPage>{return this.send(operations.listEndpointDevices,{signal,query:new URLSearchParams({deployment:'true'})});}
   setDeviceApproval(id:string,body:import('@olo-labs/toolgate-contracts').EndpointApprovalRequest,key:string):Promise<import('@olo-labs/toolgate-contracts').EndpointDeviceRecord>{return this.send(operations.setEndpointApproval,{id,body,key});}
   requestDeviceApproval(id:string,body:import('@olo-labs/toolgate-contracts').EndpointRevokeRequest,key:string):Promise<import('@olo-labs/toolgate-contracts').EndpointDeviceRecord>{return this.send(operations.requestEndpointDeviceApproval,{id,body,key});}

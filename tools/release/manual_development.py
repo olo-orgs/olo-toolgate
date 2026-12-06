@@ -1,6 +1,6 @@
 # Copyright 2026 OLO Labs
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit manual development builds/publication; no CI, tests, scans or smoke gates."""
+"""Explicit manual development builds/publication; no CI, tests, scans or smoke gates, only a startup gate."""
 import json
 import os
 from pathlib import Path
@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
+import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,10 +22,12 @@ sys.path.insert(0, str(ROOT))
 from publication import public_asset
 from tools.release.bundle import checksum_assets
 from tools.release import development_source, github_release, images as image_publication
+from tools.ci import starter_jvm_image
 
 HELM_IMAGE = 'alpine/helm:3.17.3'
 IMAGES = {name: 'olo-toolgate-'+name for name in ('control', 'gateway', 'quickstart', 'device')}
 IMAGES['secured_device'] = 'olo-toolgate-linux-secured-device'
+IMAGES['langgraph_runtime'] = 'olo-toolgate-langgraph-runtime'
 
 
 def run(*args, capture=False, input=None):
@@ -40,9 +44,42 @@ def metadata():
     return info
 
 
+def startup_gate(image, timeout=180):
+    """Refuses an image whose Control never becomes ready, such as a dependency mismatch that only fails at boot."""
+    container = run('docker', 'run', '-d', '--tmpfs', '/data:rw,uid=65532,gid=65532', '-p', '127.0.0.1::8080',
+                    image, capture=True).stdout.strip()
+    try:
+        port = run('docker', 'port', container, '8080/tcp', capture=True).stdout.split(':')[-1].strip()
+        deadline = time.monotonic()+timeout
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{port}/health/ready', timeout=3) as response:
+                    if response.status == 200:
+                        return
+            except OSError:
+                pass
+            if run('docker', 'inspect', '-f', '{{.State.Running}}', container, capture=True).stdout.strip() != 'true':
+                break
+            time.sleep(1)
+        print(run('docker', 'logs', '--tail', '50', container, capture=True).stdout, file=sys.stderr)
+        raise RuntimeError(image+' did not become ready; refusing to publish it')
+    finally:
+        subprocess.run(['docker', 'rm', '-f', container], cwd=ROOT, capture_output=True)
+
+
+def prepare_starter_worker():
+    """Retain the exact candidate bytes whose verified manifest packages will pin."""
+    directory = OUTPUT/'starter-jvm'
+    selected = starter_jvm_image.build(directory)
+    shutil.copyfile(directory/starter_jvm_image.ARCHIVE, ASSETS/starter_jvm_image.ARCHIVE)
+    shutil.copyfile(directory/'image.json', ASSETS/'starter-jvm-image.json')
+    os.environ['TOOLGATE_JVM_IMAGE_DIGEST'] = selected
+
+
 def build():
     ASSETS.mkdir(parents=True, exist_ok=True)
     info = metadata()
+    prepare_starter_worker()
     version = info['binaryVersion']
     common = ['--build-arg', 'VERSION='+version, '--build-arg', 'REVISION='+info['commit'],
               '--build-arg', 'BUILD_NUMBER='+os.environ['GITHUB_RUN_NUMBER']+' ('+info['commit'][:7]+')']
@@ -58,12 +95,15 @@ def build():
     run('docker', 'build', '-f', 'apps/quickstart/Dockerfile', *common, *clients,
         '--build-arg', 'CONTROL_IMAGE=olo-toolgate-control:manual-quickstart',
         '-t', 'olo-toolgate-quickstart:manual-development', '.')
+    startup_gate('olo-toolgate-quickstart:manual-development')
     run('docker', 'build', '-f', 'apps/device/Dockerfile', *common,
         '--build-arg', 'QUICKSTART_IMAGE=olo-toolgate-quickstart:manual-development',
         '-t', 'olo-toolgate-device:manual-development', '.')
     run('docker', 'build', '-f', 'apps/device/secured.Dockerfile',
         '--build-arg', 'DEVICE_IMAGE=olo-toolgate-device:manual-development',
         '-t', 'olo-toolgate-linux-secured-device:manual-development', '.')
+    run('docker', 'build', *common, '-t', 'olo-toolgate-langgraph-runtime:manual-development',
+        'apps/langgraph-runtime')
     for path in sorted(CLIENTS.iterdir()):
         if path.is_file() and public_asset(path):
             shutil.copyfile(path, ASSETS/path.name)
@@ -84,6 +124,18 @@ def build():
     pom = ROOT/'packages/contracts/java/build/publications/mavenJava/pom-default.xml'
     shutil.copyfile(pom, ASSETS/('toolgate-contracts-'+info['libraryVersion']+'.pom'))
     run(sys.executable, 'tools/release/bundle.py', '--output', str(ASSETS))
+    run(sys.executable, 'bot/build.py', '--version', version)
+    run(sys.executable, 'tools/release/profiles.py', '--source', 'bot/bin', '--output', str(ASSETS),
+        '--version', version, '--commit', info['commit'])
+    wrapper=str(ROOT/'gradlew')
+    for group in ('java-tools','mocked-tools'):
+        run(wrapper,'--no-daemon','-p',str(ROOT/'examples'/group),
+            '-PtoolgateSdkRepo='+str(ROOT/'build/sdk-repo'),'clean','toolgatePackage')
+    run(wrapper,'--no-daemon','-p',str(ROOT/'bot/tools'),
+        '-PtoolgateSdkRepo='+str(ROOT/'build/sdk-repo'),'clean','toolgatePackage')
+    run(sys.executable,'core-mcp/build.py','--cli','target/debug/toolgate','--without-tests')
+    run(sys.executable,'tools/release/tool_packages.py','--output',str(ASSETS),
+        '--version',version,'--commit',info['commit'])
     for document in ('RELEASE-NOTES.md', 'RELEASE-NOTES.generated.md', 'contributors.json'):
         shutil.copyfile(ROOT/'release-notes'/document, ASSETS/document)
     chart = OUTPUT/'chart'
@@ -96,27 +148,39 @@ def build():
         'package', 'build/manual-development/chart', '--version', info['libraryVersion'],
         '--app-version', version, '--destination', 'build/manual-development/assets')
     (ASSETS/'development-release.json').write_text(json.dumps(info, indent=2)+'\n', encoding='utf-8')
+    run(sys.executable, 'tools/release/olo_chart.py', 'package', '--version', version,
+        '--registry', namespace, '--destination', str(ASSETS))
     checksum_assets(ASSETS)
 
 
 def publish():
     info = json.loads((ASSETS/'development-release.json').read_text(encoding='utf-8'))
     development_source.verify(info)
+    from tools.release.tool_packages import validate
+    validate(ASSETS,info['binaryVersion'],info['commit'])
     repo = os.environ['GITHUB_REPOSITORY']
     namespace = os.environ.get('DOCKERHUB_NAMESPACE') or os.environ['DOCKERHUB_USERNAME']
+    from tools.release.olo_chart import verify as verify_olo_chart
+    verify_olo_chart(ASSETS/f'olo-{info["libraryVersion"]}.tgz', info['libraryVersion'], namespace)
+    verify_olo_chart(ASSETS/f'olo-device-{info["libraryVersion"]}.tgz', info['libraryVersion'], namespace, name='olo-device')
     images = image_publication.publish(run, repo, info['commit'], namespace,
         {component:(name+':manual-development',name) for component,name in IMAGES.items()},
         info['dockerTag'], source_branch=info['sourceBranch'],
-        branch_alias='dev-'+info['branchKey'])
+        branch_alias='dev-'+info['branchAlias'])
     owner = repo.split('/')[0].lower()
+    from tools.release.chart_registry import registry as chart_registry
+    registry = chart_registry(owner, info['libraryVersion'])
     run('docker', 'run', '--rm', '--env', 'GH_TOKEN', '--env', 'GITHUB_ACTOR',
-        '--env', 'HELM_OWNER='+owner, '--env', 'HELM_VERSION='+info['libraryVersion'],
+        '--env', 'HELM_REGISTRY='+registry, '--env', 'HELM_VERSION='+info['libraryVersion'],
         '-v', str(ROOT)+':/work', '-w', '/work', '--entrypoint', 'sh', HELM_IMAGE, '-c',
         'printf %s "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin && '
-        'helm push "build/manual-development/assets/olo-toolgate-${HELM_VERSION}.tgz" "oci://ghcr.io/${HELM_OWNER}/charts"')
+        'helm push "build/manual-development/assets/olo-toolgate-${HELM_VERSION}.tgz" "$HELM_REGISTRY"')
     info.update(images=images, maven='io.github.olo-labs:toolgate-contracts:'+info['libraryVersion'],
                 npm='@olo-labs/toolgate-contracts@'+info['libraryVersion'],
-                helm='oci://ghcr.io/'+owner+'/charts/olo-toolgate:'+info['libraryVersion'])
+                helm=registry+'/olo-toolgate:'+info['libraryVersion'])
+    from tools.release.olo_chart import publish as publish_olo_chart
+    info['helmOlo']=publish_olo_chart(ASSETS/f'olo-{info["libraryVersion"]}.tgz', info['libraryVersion'], run=run)
+    info['helmDevice']=publish_olo_chart(ASSETS/f'olo-device-{info["libraryVersion"]}.tgz', info['libraryVersion'], run=run, name='olo-device')
     (ASSETS/'development-release.json').write_text(json.dumps(info, indent=2)+'\n', encoding='utf-8')
     compatibility = ASSETS/'compatibility.json'
     distribution = json.loads(compatibility.read_text(encoding='utf-8'))
@@ -129,7 +193,10 @@ def publish():
     notes = OUTPUT/'notes.md'
     notes.write_text('Manual development build for commit `'+info['commit']+'`.\n\n'
         'Source branch: `'+info['sourceBranch']+'`.\n\n'
-        'No CI verification, tests, scans or smoke tests were run. Maven registry publication is disabled.\n\n'
+        'No CI verification, tests, scans or smoke tests were run; the Quickstart image only had to start and become ready. '
+        'Maven registry publication is disabled.\n\n'
+        'Starter packages pin the attached JVM worker OCI candidate. Its metadata is not-qualified; '
+        'this release does not establish managed runtime, worker/broker publication or execution acceptance.\n\n'
         'Library version: `'+info['libraryVersion']+'`. Container digests and checksums are attached.\n\n'
         +(ASSETS/'RELEASE-NOTES.md').read_text(encoding='utf-8'), encoding='utf-8')
     github_release.publish(run, repo, info['releaseTag'], info['commit'], ASSETS,
@@ -149,8 +216,11 @@ def npm_version_id(owner, version):
 
 
 def publish_typescript():
-    info = json.loads((ASSETS/'development-release.json').read_text(encoding='utf-8'))
+    published = json.loads((ASSETS/'development-release.json').read_text(encoding='utf-8'))
+    info = development_source.load()
     development_source.verify(info)
+    if any(published.get(key) != info[key] for key in ('version','commit','sourceBranch','runId','runAttempt')):
+        raise ValueError('Prepared TypeScript release differs from the immutable source selection')
     package = ASSETS/('olo-labs-toolgate-contracts-'+info['version']+'.tgz')
     with tarfile.open(package, 'r:gz') as archive:
         manifest = archive.extractfile('package/package.json')
@@ -167,7 +237,7 @@ def publish_typescript():
     run('npm', 'publish', str(package), '--registry', 'https://npm.pkg.github.com',
         '--tag', tag, '--ignore-scripts')
     if image_publication.current_head(run, os.environ['GITHUB_REPOSITORY'], info['sourceBranch'], info['commit']):
-        for alias in ['dev-'+info['branchKey']]+(['dev'] if info['sourceBranch'] == 'main' else []):
+        for alias in ['dev-'+info['branchAlias']]+(['dev'] if info['sourceBranch'] == 'main' else []):
             run('npm', 'dist-tag', 'add', '@olo-labs/toolgate-contracts@'+info['version'], alias,
                 '--registry', 'https://npm.pkg.github.com')
 

@@ -1,6 +1,6 @@
 # Copyright 2026 OLO Labs
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic executable staging; the existing Rust CLI remains the single .tgpkg packager."""
+"""Deterministic executable staging; the existing Rust CLI remains the single .olotool packager."""
 from __future__ import annotations
 
 import contextlib
@@ -14,7 +14,7 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from ._version import SDK_VERSION
+from ._version import SDK_VERSION, CONTRACTS_VERSION
 from .descriptor import build_project
 
 BOOTSTRAP = '''# Generated ToolGate Python executable. Native wheel contents are loaded from a private temporary directory.
@@ -47,6 +47,12 @@ def stage(root=None, output=None):
         project, modules, result = build_project(root)
     if re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", project.version) is None:
         raise ValueError("The package version must be SemVer")
+    runtime = {"runtimeId": "python", "language": "python", "version": "3.10"}
+    image = project.settings.get("runtime_image_digest")
+    if image is not None:
+        if not isinstance(image, str) or re.fullmatch(r"sha256:[a-f0-9]{64}", image) is None:
+            raise ValueError("runtime_image_digest must be an immutable sha256 digest")
+        runtime["baseImageDigest"] = image
     out = Path(output or project.build_dir / "staging").resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "artifacts").mkdir(exist_ok=True)
@@ -130,17 +136,22 @@ def stage(root=None, output=None):
     manifest = {"schemaVersion": 2, "kind": "SDK", "id": result.index["id"], "version": project.version,
                 "publisher": result.index["publisher"], "sdk": {"language": "PYTHON", "version": SDK_VERSION,
                     "protocol": {"min": 2, "max": 2}, "descriptorGeneration": 1},
-                "compatibility": {"contractsVersion": "0.10.0-dev"},
-                "runtimes": [{"runtimeId": "python", "language": "python", "version": "3.10"}],
+                "compatibility": {"contractsVersion": CONTRACTS_VERSION},
+                "runtimes": [runtime],
                 "tools": [{"descriptor": d, "runtimeId": "python", "entryPoint": "toolgate.runtime",
                            "artifactIds": ["tool"]} for d in result.descriptors.values()],
                 "artifacts": [{"artifactId": "tool", "path": "artifacts/tool.pyz", "mediaType": "application/zip",
                                "runtimeId": "python"}], "credentialReferences": [], "connections": [],
                 "composition": [], "limits": {"maxTools": 64, "maxDescriptorBytes": 1048576}}
     # Match the source contract version at SDK build time, never a moving repository at execution time.
-    from ._version import CONTRACTS_VERSION
-    manifest["compatibility"]["contractsVersion"] = CONTRACTS_VERSION
     (out / "toolgate-package.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2)+"\n", encoding="utf-8")
+    # Training hints sit beside the manifest, never in the package, so a changed phrasing does not change a digest.
+    hints = out / "training" / "annotations.json"
+    if result.training:
+        hints.parent.mkdir(exist_ok=True)
+        hints.write_text(json.dumps({"generatedBy": "toolgate-sdk-python", "tools": result.training}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    elif hints.exists():
+        hints.unlink()
     return out
 
 
@@ -148,7 +159,7 @@ def pack(root=None, output=None):
     from .descriptor.project import load_project
     project = load_project(root)
     staging = stage(project.root)
-    destination = Path(output or project.build_dir / (project.name + "-" + project.version + ".tgpkg"))
+    destination = Path(output or project.build_dir / (project.name + "-" + project.version + ".olotool"))
     cli = os.environ.get("TOOLGATE_CLI", "toolgate")
     subprocess.run([cli, "pack", str(staging), "--output", str(destination)], check=True, stdout=sys.stderr)
     subprocess.run([cli, "validate", str(destination)], check=True, stdout=sys.stderr)

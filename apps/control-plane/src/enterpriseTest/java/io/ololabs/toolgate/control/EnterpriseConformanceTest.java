@@ -29,15 +29,15 @@ class EnterpriseConformanceTest {
     @TempDir java.nio.file.Path temp;
     @BeforeEach void graph() {
         entries=new HashMap<>();GroupGraph.defaults(entries,codec);
-        add(Kind.USER,new ControlUser("alice","Alice",true,1L));add(Kind.USER,new ControlUser("bob","Bob",true,1L));add(Kind.USER,new ControlUser("admin","Administrator",true,1L));
-        add(Kind.TEAM,new ControlTeam("team-a","Team A",true,1L,List.of("alice"),List.of()));
-        add(Kind.TEAM,new ControlTeam("team-b","Team B",true,1L,List.of("alice"),List.of()));
+        add(Kind.USER,new ControlUser("alice","Alice",true,1L, null, null, null));add(Kind.USER,new ControlUser("bob","Bob",true,1L, null, null, null));add(Kind.USER,new ControlUser("admin","Administrator",true,1L, null, null, null));
+        add(Kind.TEAM,new ControlTeam("team-a","Team A",true,1L,List.of("alice"),List.of(),null));
+        add(Kind.TEAM,new ControlTeam("team-b","Team B",true,1L,List.of("alice"),List.of(),null));
         GroupGraph.addDefault(entries,codec,Kind.USER,"bob");GroupGraph.addDefault(entries,codec,Kind.USER,"admin");
         add(Kind.IDENTITY_BINDING,new ControlIdentityBinding("identity-alice","Alice identity",true,1L,"alice","https://identity.example","alice-subject",1L,NOW-1000,NOW,1L,"REVIEWED",0L));
         // Owners are deliberately different from the executing human.
         add(Kind.AGENT,new ControlAgent("agent","Agent",null,true,1L,"bob"));
-        add(Kind.AGENT_GROUP,new ControlAgentGroup("group-a","Group A",null,true,1L,List.of("agent"),List.of()));
-        add(Kind.AGENT_GROUP,new ControlAgentGroup("group-b","Group B",null,true,1L,List.of("agent"),List.of()));
+        add(Kind.AGENT_GROUP,new ControlAgentGroup("group-a","Group A",null,true,1L,List.of("agent"),List.of(),null));
+        add(Kind.AGENT_GROUP,new ControlAgentGroup("group-b","Group B",null,true,1L,List.of("agent"),List.of(),null));
         add(Kind.DEVICE,new ControlDevice("device","Device",true,1L,"bob"));
         add(Kind.DEVICE_GROUP,new ControlDeviceGroup("devices-a","Devices A",true,1L,List.of("device")));
         add(Kind.DEVICE_GROUP,new ControlDeviceGroup("devices-b","Devices B",true,1L,List.of("device")));
@@ -67,6 +67,43 @@ class EnterpriseConformanceTest {
     EnterpriseDecision decide(EnterpriseContext context) {return new EnterpriseEvaluator(codec).evaluate(TENANT,directory(),input(context,List.of(new ResourceDescriptor(ResourceKind.FILE,"data/report.txt"))));}
     void policy(String id,Decision decision) {add(Kind.POLICY,new ControlPolicy(id,id,true,1L,decision,scope("tools-a","devices-a"),new GroupSelection(List.of(),true),new GroupSelection(List.of(),true),new GroupSelection(List.of("team-b"),false)));}
 
+    void superuser() {
+        add(Kind.ROLE,new ControlRole("tenant-super","Tenant superuser",true,1L,UserRole.SUPER_ADMIN,EnterpriseRoleType.MANAGEMENT,List.of()));
+        add(Kind.TEAM,new ControlTeam("team-a","Team A",true,2L,List.of("alice"),List.of("tenant-super"),null));
+        remove(Kind.GRANT,"human");
+    }
+    @Test void superuserHasTenantWideHumanAuthorityFromLiveMembership() {
+        superuser(); var decision=decide(context(RequestMode.HUMAN,"binding-a"));
+        assertEquals(Decision.ALLOW,decision.decision());
+        assertTrue(decision.witnesses().getFirst().grantId().startsWith("super-admin-"));
+        assertEquals("team-a",decision.witnesses().getFirst().teamId());
+        assertEquals(2,TenantSuperuser.grants(directory(),codec,"alice").size());
+        remove(Kind.ROLE,"tenant-super");
+        assertEquals(EnterpriseDecisionReason.NO_GRANT,decide(context(RequestMode.HUMAN,"binding-a")).reason());
+    }
+    @Test void superuserCannotCrossTenantOrUseDisabledIdentityOrInvalidBinding() {
+        superuser(); var input=input(context(RequestMode.HUMAN,"binding-a"),List.of(new ResourceDescriptor(ResourceKind.FILE,"data/report.txt")));
+        assertEquals(EnterpriseDecisionReason.INVALID_CONTEXT,new EnterpriseEvaluator(codec).evaluate(
+            io.ololabs.toolgate.control.fixtures.Tenants.id("other-enterprise"),directory(),input).reason());
+        remove(Kind.BINDING,"binding-a");
+        assertEquals(EnterpriseDecisionReason.NO_BINDING,decide(context(RequestMode.HUMAN,"binding-a")).reason());
+        graph(); superuser();
+        add(Kind.USER,new ControlUser("alice","Alice",false,2L,null,null,null));
+        assertEquals(EnterpriseDecisionReason.IDENTITY_DISABLED,decide(context(RequestMode.HUMAN,"binding-a")).reason());
+    }
+    @Test void superuserRetainsPolicyObligationsAndIndependentDelegatedCapabilities() {
+        superuser();
+        assertEquals(Decision.ALLOW,decide(context(RequestMode.DELEGATED,"binding-a")).decision());
+        remove(Kind.GRANT,"capability");
+        assertEquals(EnterpriseDecisionReason.NO_GRANT,decide(context(RequestMode.DELEGATED,"binding-a")).reason());
+        policy("review",Decision.ASK);
+        assertEquals(Decision.ASK,decide(context(RequestMode.HUMAN,"binding-a")).decision());
+        policy("deny",Decision.BLOCK);
+        assertEquals(Decision.BLOCK,decide(context(RequestMode.HUMAN,"binding-a")).decision());
+        remove(Kind.POLICY,"review");remove(Kind.POLICY,"deny");
+        workload("workload","agent",RequestMode.SERVICE,null,null);
+        assertEquals(EnterpriseDecisionReason.NO_GRANT,decide(context(RequestMode.SERVICE,"binding-a")).reason());
+    }
     @Test void completeDelegatedPathAllowsWithoutOwnerEquality() {var decision=decide(context(RequestMode.DELEGATED,"binding-a"));assertEquals(Decision.ALLOW,decision.decision());assertEquals("team-a",decision.witnesses().getFirst().teamId());assertEquals("group-a",decision.witnesses().getFirst().agentGroupId());}
     @Test void humanExecutionRequiresOnlyHumanGrantAndBinding() {remove(Kind.DELEGATION,"delegation");remove(Kind.GRANT,"capability");assertEquals(Decision.ALLOW,decide(context(RequestMode.HUMAN,"binding-a")).decision());}
     /** M3.6: a person's own call is decided by their teams and HUMAN grants alone; no agent record is consulted. */
@@ -103,7 +140,7 @@ class EnterpriseConformanceTest {
     @Test void allowPolicyDoesNotCreateMissingGrant() {remove(Kind.GRANT,"human");policy("allow",Decision.ALLOW);assertEquals(Decision.BLOCK,decide(context(RequestMode.HUMAN,"binding-a")).decision());}
     @Test void blockOverridesEveryGrant() {policy("block",Decision.BLOCK);policy("allow",Decision.ALLOW);assertEquals(EnterpriseDecisionReason.BLOCKED,decide(context(RequestMode.DELEGATED,"binding-a")).reason());}
     @Test void askObligationsAccumulateAcrossAllowPaths() {policy("ask-a",Decision.ASK);policy("ask-b",Decision.ASK);policy("allow",Decision.ALLOW);var d=decide(context(RequestMode.DELEGATED,"binding-a"));assertEquals(Decision.ASK,d.decision());assertEquals(List.of("ask-a","ask-b"),d.obligations());}
-    @Test void disabledIdentityCannotBeApproved() {policy("ask",Decision.ASK);add(Kind.USER,new ControlUser("alice","Alice",false,2L));assertEquals(EnterpriseDecisionReason.IDENTITY_DISABLED,decide(context(RequestMode.DELEGATED,"binding-a")).reason());}
+    @Test void disabledIdentityCannotBeApproved() {policy("ask",Decision.ASK);add(Kind.USER,new ControlUser("alice","Alice",false,2L, null, null, null));assertEquals(EnterpriseDecisionReason.IDENTITY_DISABLED,decide(context(RequestMode.DELEGATED,"binding-a")).reason());}
     @Test void missingRequiredTrustEvidenceDeniesButUnconditionalGrantNeedsNoUnusedAttestation() {
         remove(Kind.DEVICE_EVIDENCE,"evidence");assertEquals(Decision.ALLOW,decide(context(RequestMode.HUMAN,"binding-a")).decision());
         var ordinary=scope("tools-a","devices-a");
@@ -139,13 +176,13 @@ class EnterpriseConformanceTest {
     @Test void filesystemAndUrlEscapesRejectBeforePermissionEvaluation() {for(var path:List.of("../outside","data/../outside","C:/outside","data\\outside","data/%2e%2e/outside","data/NUL"))assertThrows(Failure.class,()->ResourceExtraction.normalize(ResourceKind.FILE,path));assertThrows(Failure.class,()->ResourceExtraction.normalize(ResourceKind.URL,"https://example.test/a/../private"));assertThrows(Failure.class,()->ResourceExtraction.normalize(ResourceKind.URL,"https://user:pass@example.test/private"));}
     @Test void mandatoryMembershipAndPrimaryToolGroupAreValidated() {GroupGraph.removeMember(entries,codec,Kind.AGENT,"agent");assertThrows(IllegalArgumentException.class,()->codec.validatePolicies(directory()));graph();add(Kind.TOOL_GROUP,new ControlToolGroup("tools-b","Tools B",true,2L,List.of("tool")));assertThrows(IllegalArgumentException.class,()->codec.validatePolicies(directory()));}
     @Test void slugsAreUniquePerKindAndFollowTheRoutePattern() {
-        add(Kind.AGENT,new ControlAgent("agent","Agent","finance-bot",true,2L,"bob"));add(Kind.AGENT_GROUP,new ControlAgentGroup("group-a","Group A","finance-bot",true,2L,List.of("agent"),List.of()));
+        add(Kind.AGENT,new ControlAgent("agent","Agent","finance-bot",true,2L,"bob"));add(Kind.AGENT_GROUP,new ControlAgentGroup("group-a","Group A","finance-bot",true,2L,List.of("agent"),List.of(),null));
         codec.validatePolicies(directory());
-        add(Kind.AGENT_GROUP,new ControlAgentGroup("group-b","Group B","finance-bot",true,2L,List.of("agent"),List.of()));
+        add(Kind.AGENT_GROUP,new ControlAgentGroup("group-b","Group B","finance-bot",true,2L,List.of("agent"),List.of(),null));
         assertThrows(IllegalArgumentException.class,()->codec.validatePolicies(directory()));
         assertThrows(RuntimeException.class,()->codec.entry(Kind.AGENT,codec.json(new ControlAgent("agent","Agent","Finance_Bot",true,3L,"bob"))));
     }
-    @Test void groupRoleTypeCannotBeMisassigned() {add(Kind.ROLE,new ControlRole("human-role","Human role",true,1L,UserRole.BASIC,EnterpriseRoleType.HUMAN,List.of()));add(Kind.AGENT_GROUP,new ControlAgentGroup("group-a","Group A",null,true,2L,List.of("agent"),List.of("human-role")));assertThrows(IllegalArgumentException.class,()->codec.validatePolicies(directory()));}
+    @Test void groupRoleTypeCannotBeMisassigned() {add(Kind.ROLE,new ControlRole("human-role","Human role",true,1L,UserRole.BASIC,EnterpriseRoleType.HUMAN,List.of()));add(Kind.AGENT_GROUP,new ControlAgentGroup("group-a","Group A",null,true,2L,List.of("agent"),List.of("human-role"),null));assertThrows(IllegalArgumentException.class,()->codec.validatePolicies(directory()));}
     @Test void managementRoleCannotBeRuntimeGrantSource() {add(Kind.ROLE,new ControlRole("management","Management",true,1L,UserRole.ADMINISTRATOR,EnterpriseRoleType.MANAGEMENT,List.of()));grant("human","management",EnterpriseSourceType.ROLE,EnterpriseGrantPurpose.HUMAN,scope("tools-a","devices-a"));assertThrows(IllegalArgumentException.class,()->codec.validatePolicies(directory()));}
     @Test void deterministicDecisionDoesNotDependOnMapIterationOrder() {var expected=codec.json(decide(context(RequestMode.DELEGATED,"binding-a")));var reverse=new ArrayList<>(entries.entrySet());Collections.reverse(reverse);entries=new LinkedHashMap<>();for(var e:reverse)entries.put(e.getKey(),e.getValue());assertEquals(expected,codec.json(decide(context(RequestMode.DELEGATED,"binding-a"))));}
     @Test void legacyIndividualAssignmentsAreRejected() {assertThrows(Failure.class,()->codec.entry(Kind.USER,"{\"id\":\"user\",\"name\":\"User\",\"enabled\":true,\"revision\":1,\"access\":{\"role\":\"SUPER_ADMIN\"}}"));assertThrows(Failure.class,()->codec.entry(Kind.AGENT,"{\"id\":\"agent\",\"name\":\"Agent\",\"enabled\":true,\"revision\":1,\"ownerUserId\":\"alice\",\"allowedToolIds\":[]}"));}

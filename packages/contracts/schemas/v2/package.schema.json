@@ -3,7 +3,7 @@
   "$id": "https://schemas.ololabs.io/toolgate/v2/package.schema.json",
   "$comment": "Copyright 2026 OLO Labs; SPDX-License-Identifier: Apache-2.0",
   "title": "Tool package manifest v2",
-  "description": "toolgate-package.json in a .tgpkg (platform-requirements.md \u00a77). Credential values are forbidden.",
+  "description": "toolgate-package.json in a .olotool (platform-requirements.md \u00a77). Credential values are forbidden.",
   "$ref": "#/$defs/PackageManifest",
   "$defs": {
     "PackageKind": {
@@ -225,6 +225,42 @@
         "artifactIds"
       ]
     },
+    "TriggerDefinition": {
+      "type": "object",
+      "description": "Trigger export (ADR 058, plan 5.9): the signed trigger descriptor plus packaging members outside the digest. Trigger names share the package export namespace with tools.",
+      "additionalProperties": false,
+      "properties": {
+        "descriptor": {
+          "$ref": "trigger.schema.json#/$defs/TriggerDescriptor"
+        },
+        "triggerDescriptorDigest": {
+          "$ref": "identifiers.schema.json#/$defs/Digest"
+        },
+        "runtimeId": {
+          "$ref": "identifiers.schema.json#/$defs/DeclarationId"
+        },
+        "entryPoint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "artifactIds": {
+          "type": "array",
+          "items": {
+            "$ref": "identifiers.schema.json#/$defs/DeclarationId"
+          },
+          "maxItems": 8,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "descriptor",
+        "triggerDescriptorDigest",
+        "runtimeId",
+        "entryPoint",
+        "artifactIds"
+      ]
+    },
     "MappingKind": {
       "type": "string",
       "enum": [
@@ -364,7 +400,7 @@
     },
     "PackageManifest": {
       "type": "object",
-      "description": "Package manifest v2. v1 manifests stay readable and are upgraded on read.",
+      "description": "Current package manifest. Earlier formats are rejected without conversion.",
       "additionalProperties": false,
       "properties": {
         "schemaVersion": {
@@ -402,6 +438,14 @@
           "type": "array",
           "items": {
             "$ref": "package.schema.json#/$defs/ToolDefinition"
+          },
+          "maxItems": 64
+        },
+        "triggers": {
+          "type": "array",
+          "description": "Trigger exports. descriptorSetDigest covers them with the tools.",
+          "items": {
+            "$ref": "package.schema.json#/$defs/TriggerDefinition"
           },
           "maxItems": 64
         },
@@ -701,6 +745,14 @@
           "additionalProperties": {
             "$ref": "service-profile.schema.json#/$defs/TlsSettings"
           }
+        },
+        "effectPolicies": {
+          "type": "array",
+          "description": "Explicit operator review for generic routes. Package declarations cannot confer effect authority.",
+          "items": {
+            "$ref": "effect-authorization.schema.json#/$defs/RouteEffectPolicy"
+          },
+          "maxItems": 256
         }
       },
       "required": [

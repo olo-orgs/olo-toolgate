@@ -17,12 +17,13 @@ dependencies {
     testImplementation(project(":service-authorization"))
     implementation(enforcedPlatform(libs.quarkus.bom))
     listOf("rest-jackson", "jdbc-postgresql", "flyway", "smallrye-jwt", "smallrye-health",
-        "micrometer-registry-prometheus", "opentelemetry", "logging-json", "smallrye-openapi")
+        "micrometer-registry-prometheus", "opentelemetry", "logging-json", "smallrye-openapi", "websockets-next")
         .forEach { implementation("io.quarkus:quarkus-$it") }
     implementation("org.flywaydb:flyway-database-postgresql")
     implementation(libs.sqlite.jdbc)
     implementation(libs.jackson.yaml)
     implementation(libs.json.schema)
+    implementation(libs.cel)
     implementation(libs.bouncycastle.pkix)
     implementation(project(":package-archive"))
     implementation(project(":sdk-java-api"))
@@ -33,6 +34,7 @@ dependencies {
         implementation(project(":contracts-java"))
     }
     testImplementation(libs.junit.jupiter)
+    testImplementation(testFixtures(project(":package-archive")))
     testRuntimeOnly(libs.junit.launcher)
 }
 
@@ -54,6 +56,7 @@ tasks.register<Test>("sdkWorkerTest") {
     val cli = providers.environmentVariable("TOOLGATE_CLI").getOrElse("")
     doFirst { require(cli.isNotBlank()) { "sdkWorkerTest requires TOOLGATE_CLI pointing to the verified native package CLI" } }
     systemProperty("toolgate.cli", cli)
+    systemProperty("toolgate.productVersion", rootProject.file("VERSION").readText().trim())
     systemProperty("toolgate.fixtures", rootProject.file("tests/fixtures/contracts/v1/valid.json").absolutePath)
     systemProperty("toolgate.sdkLibraries", rootProject.file("tool-sdk/json-sdk/build/install/toolgate-json-sdk/lib").absolutePath)
     systemProperty("toolgate.workerWorkRoot", rootProject.file("build/sdk-worker-e2e").absolutePath)
@@ -69,16 +72,75 @@ val enterpriseTests = sourceSets.create("enterpriseTest") {
 sourceSets.test { java.srcDir("src/sharedTest/java") }
 sourceSets.test { resources.srcDir("src/enterpriseTest/resources") }
 enterpriseTests.java.srcDir("src/sharedTest/java")
+// Retain the minimum security pin across Quarkus platform updates (CVE-2026-102554).
+val guava = libs.guava.get()
+configurations.configureEach {
+    resolutionStrategy.eachDependency {
+        if (requested.group == guava.group && requested.name == guava.name) {
+            useVersion(guava.version!!)
+            because("CVE-2026-102554")
+        }
+    }
+}
+// OpenTelemetry is never overridden: the Quarkus extension, SDK and exporters use matching internal APIs.
+// Quarkus 4.0.1 aligns them on the patched 1.67.0 release for CVE-2026-118259.
+// This fails the build, not the started app, when any OpenTelemetry module leaves the BOM's version.
+val quarkusOpenTelemetry = configurations.detachedConfiguration(
+    dependencies.enforcedPlatform("io.quarkus.platform:quarkus-bom:${libs.versions.quarkus.get()}"),
+    dependencies.create("io.opentelemetry:opentelemetry-sdk"),
+).apply { resolutionStrategy.deactivateDependencyLocking() }
+val verifyOpenTelemetryAlignment = tasks.register("verifyOpenTelemetryAlignment") {
+    group = "verification"
+    description = "Checks that every OpenTelemetry module is on the Quarkus BOM's version"
+    val expected = quarkusOpenTelemetry.incoming.resolutionResult.rootComponent.map { root ->
+        root.dependencies.filterIsInstance<org.gradle.api.artifacts.result.ResolvedDependencyResult>()
+            .map { it.selected.moduleVersion!! }.single { it.name == "opentelemetry-sdk" }.version
+    }
+    val resolved = configurations.runtimeClasspath.flatMap { it.incoming.resolutionResult.rootComponent }.map { root ->
+        val seen = mutableSetOf<org.gradle.api.artifacts.result.ResolvedComponentResult>()
+        fun walk(component: org.gradle.api.artifacts.result.ResolvedComponentResult) {
+            if (seen.add(component)) component.dependencies
+                .filterIsInstance<org.gradle.api.artifacts.result.ResolvedDependencyResult>().forEach { walk(it.selected) }
+        }
+        walk(root)
+        seen.mapNotNull { it.moduleVersion }.filter { it.group == "io.opentelemetry" }.map { "${it.name}:${it.version}" }
+    }
+    doLast {
+        val bom = expected.get()
+        val drifted = resolved.get().filter { it.substringAfter(":").removeSuffix("-alpha") != bom }
+        check(drifted.isEmpty()) {
+            "OpenTelemetry modules must match the Quarkus BOM ($bom); upgrade Quarkus instead of overriding them. " +
+                "Found: ${drifted.joinToString()}"
+        }
+    }
+}
+tasks.named("check") { dependsOn(verifyOpenTelemetryAlignment) }
+tasks.named("quarkusBuild") { dependsOn(verifyOpenTelemetryAlignment) }
 configurations[enterpriseTests.implementationConfigurationName].extendsFrom(configurations.testImplementation.get())
 configurations[enterpriseTests.runtimeOnlyConfigurationName].extendsFrom(configurations.testRuntimeOnly.get())
 tasks.register<Test>("enterpriseTest") {
     description = "Runs enterprise group graph and authorization conformance tests"
+    systemProperty("toolgate.fixtures", rootProject.file("tests/fixtures/contracts/v1/valid.json").absolutePath)
     testClassesDirs = enterpriseTests.output.classesDirs
     classpath = enterpriseTests.runtimeClasspath
     useJUnitPlatform()
     outputs.upToDateWhen { false }
 }
 tasks.check { dependsOn("enterpriseTest") }
+
+val runningInCi = providers.environmentVariable("CI").map { it == "true" }.orElse(false)
+tasks.withType<Test>().matching { it.name == "test" || it.name == "enterpriseTest" }.configureEach {
+    if (runningInCi.get()) {
+        failFast = true
+        systemProperty("junit.jupiter.execution.timeout.default", "6 m")
+        systemProperty("junit.jupiter.execution.timeout.thread.mode.default", "SEPARATE_THREAD")
+        systemProperty("junit.jupiter.execution.timeout.threaddump.enabled", "true")
+        testLogging {
+            events("started", "failed", "skipped")
+            exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        }
+    }
+}
 
 val consoleDirectory = rootProject.file("apps/admin-ui/dist")
 val prebuiltConsole = providers.gradleProperty("prebuiltAdminUi").map(String::toBoolean).getOrElse(false)

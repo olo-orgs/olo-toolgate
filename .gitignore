@@ -29,6 +29,8 @@ private/
 # Local ToolGate state
 # -----------------------------------------------------------------------------
 .dev/
+/debug/profiled/state/
+/debug/profiled/installation.env
 .toolgate/
 toolgate.dev.json
 .data/
@@ -236,6 +238,21 @@ deploy/client-assets/release/
 
 # Externally provisioned Compose custody must never enter Git.
 deploy/compose/GatewayControl/custody/
+deploy/compose/WorkflowStack/state/
+deploy/compose/WorkflowStack/data/
+deploy/compose/WorkflowStack/models/
+deploy/compose/WorkflowStack/monitoring/collector-vendors.yaml
+deploy/compose/WorkflowStack/monitoring/credentials.env
 
-*.tgpkg
+*.olo
+*.olotool
 .seed
+
+# Generated build identity; version.json is the tracked source of truth.
+/release.json
+
+/bot/bin/
+/debug/profiled/monitoring/collector.yaml
+/debug/profiled/monitoring/prometheus.yaml
+!tests/fixtures/packages/cases/*.olotool
+!tool-sdk/conformance/fixtures/packages/*.olotool

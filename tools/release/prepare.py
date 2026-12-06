@@ -26,10 +26,10 @@ def run(*args, cwd=ROOT, input=None):
         raise
 
 
-def api(path, data=None, missing=False):
+def api(path, data=None, missing=False, method='POST'):
     args = ['gh', 'api', 'repos/'+os.environ['GITHUB_REPOSITORY']+'/'+path]
     if data is not None:
-        args += ['--method', 'POST', '--input', '-']
+        args += ['--method', method, '--input', '-']
     try:
         return json.loads(run(*args, input=json.dumps(data) if data is not None else None))
     except subprocess.CalledProcessError as error:
@@ -85,7 +85,7 @@ def emit(info, **extra):
     print(json.dumps(values, indent=2))
 
 
-def allocate(branch, commit, base, channel):
+def allocate(branch, commit, base, channel, release_branch=None):
     identity.versions(base, 1, channel)  # Validate before contacting GitHub.
     if branch != 'main' and not branch.startswith('release/'):
         raise ValueError('Select main or release/* as the source')
@@ -119,11 +119,14 @@ def allocate(branch, commit, base, channel):
                 for page in pages('git/matching-refs/'+kind+'?per_page=100') for item in page]
     releases = [item['tag_name'] for page in pages('releases?per_page=100') for item in page]
     for value in reserved+releases:
-        match = re.search(re.escape(base)+r'-(?:beta|rc)\.([0-9]+)$', value)
+        match = re.search(re.escape(base)+r'-(?:dev|alpha|beta|rc)\.([0-9]+)$', value)
         if match:
             highest = max(highest, int(match[1]))
     info = dict(schemaVersion=1, **identity.versions(base, highest+1, channel),
                 sourceBranch=branch, sourceCommit=sha, requestedCommit=commit, prepareRun=run_id)
+    if release_branch:
+        info['branch'] = release_branch
+        identity.validate(info)
     if channel == 'Stable' and any(ref(name) for name in ('tags/v'+base, 'tags/prepared/'+base, 'heads/release/'+base)):
         raise ValueError('Stable package version is already reserved; choose a new base version')
     create_tag(prefix+str(info['build']), sha, info)
@@ -137,7 +140,10 @@ def write_json(path, value):
 def stamp(root, info):
     """Run source-compatible generators without registry credentials or network dependency updates."""
     identity.validate(info)
-    stamp_versions(root, info)
+    if (root/'version.json').is_file():
+        write_json(root/'version.json', dict(version=info['baseVersion'], tag=identity.CHANNELS[info['channel']] or 'stable'))
+    else:
+        stamp_versions(root, info)
 
 
 def stamp_versions(root, info):
@@ -149,7 +155,8 @@ def stamp_versions(root, info):
                  'tools/client/package.py', 'apps/endpoint-client/packaging/windows-setup.iss'):
         destination=root/name
         destination.parent.mkdir(parents=True,exist_ok=True)
-        shutil.copyfile(ROOT/name,destination)
+        if (ROOT/name).resolve() != destination.resolve():
+            shutil.copyfile(ROOT/name,destination)
     old = (root/'VERSION').read_text().strip()
     mapping = root/'config/initial/releases.json'
     configurations = json.loads(mapping.read_text())
@@ -182,6 +189,10 @@ def stamp_versions(root, info):
             '        }\n\n'+marker, 1)
         gradle.write_text(script, encoding='utf-8', newline='\n')
     run(sys.executable, 'tools/contracts/version.py', '--set', info['version'], cwd=root)
+    # Release preparation is the only stage that refreshes tracked note snapshots;
+    # generate.py then embeds the same current notes in every SDK distribution.
+    from tools.contracts.version import release_notes
+    (root/'RELEASE-NOTES.md').write_text(release_notes(root), encoding='utf-8', newline='\n')
     run(sys.executable, 'tools/contracts/generate.py', cwd=root)
     lock = root/'package-lock.json'
     document = json.loads(lock.read_text())
@@ -195,7 +206,7 @@ def stamp_versions(root, info):
     # Update only workspace versions in Cargo.lock; external pins/checksums remain untouched.
     cargo = root/'Cargo.lock'
     workspace = {'olo-toolgate-contracts', 'olo-toolgate-gateway', 'olo-toolgate-client',
-                 'olo-toolgate-tenant-identity', 'olo-toolgate-tool-host', 'toolgate-cli'}
+                 'olo-toolgate-tenant-identity', 'olo-toolgate-tool-host', 'olo-toolgate-trigger-supervisor', 'toolgate-cli'}
     blocks = cargo.read_text().split('[[package]]')
     for i, block in enumerate(blocks[1:], 1):
         name = re.search(r'(?m)^name = "([^"]+)"$', block)
@@ -219,8 +230,10 @@ def commit_branch(root, info):
     branch = ref('heads/'+info['branch'])
     if branch:
         sha = branch['object']['sha']
-        existing = json.loads(base64.b64decode(api('contents/release.json?ref='+sha)['content']))
-        if existing != info:
+        metadata_path = 'version.json' if (root/'version.json').is_file() else 'release.json'
+        existing = json.loads(base64.b64decode(api('contents/'+metadata_path+'?ref='+sha)['content']))
+        expected = dict(version=info['baseVersion'], tag=identity.CHANNELS[info['channel']] or 'stable') if metadata_path == 'version.json' else info
+        if existing != expected:
             raise ValueError('Existing release branch has different preparation metadata')
         commit = api('git/commits/'+sha)
         if commit['tree']['sha'] != expected_tree or [parent['sha'] for parent in commit['parents']] != [info['sourceCommit']]:
@@ -245,6 +258,9 @@ def commit_branch(root, info):
 
 
 def resolve(branch):
+    if identity.LINE.fullmatch(branch):
+        from tools.release.line import resolve as resolve_line
+        return resolve_line(branch)
     if not branch.startswith('release/'):
         raise ValueError('Select a prepared release/* branch')
     run('git', 'check-ref-format', 'refs/heads/'+branch)
@@ -256,10 +272,20 @@ def resolve(branch):
     current = ref('heads/'+branch)
     if current is None or info['branch'] != branch or current['object']['sha'] != sha:
         raise ValueError('Prepared branch moved; prepare a new release/build number')
-    manifest = json.loads(base64.b64decode(api('contents/release.json?ref='+sha)['content']))
-    if manifest != info:
+    tree = api('git/trees/'+sha)
+    configured = any(item['path'] == 'version.json' for item in tree['tree'])
+    path = 'version.json' if configured else 'release.json'
+    manifest = json.loads(base64.b64decode(api('contents/'+path+'?ref='+sha)['content']))
+    expected = dict(version=info['baseVersion'], tag=identity.CHANNELS[info['channel']] or 'stable') if configured else info
+    if manifest != expected:
         raise ValueError('Prepared commit manifest differs from immutable preparation record')
     return sha, info
+
+
+def verify_attempt(sha, info, run_id):
+    name = f"release-builds/{info['baseVersion']}/{info['build']}"
+    if info.get('prepareRun') != run_id or tag(name) != (sha, info):
+        raise ValueError('Build differs from its immutable attempt reservation')
 
 
 def claim(sha, info, reuse):
@@ -284,7 +310,9 @@ def main():
     parser.add_argument('--root', type=Path)
     args = parser.parse_args()
     if args.operation == 'allocate':
-        info = allocate(os.environ['SOURCE_BRANCH'], os.environ['SOURCE_COMMIT'], os.environ['BASE_VERSION'], os.environ['CHANNEL'])
+        source_ref = os.environ['SOURCE_BRANCH'] if os.environ['SOURCE_COMMIT'] == 'latest' else os.environ['SOURCE_COMMIT']
+        config = json.loads(base64.b64decode(api('contents/version.json?ref='+quote(source_ref, safe=''))['content']))
+        info = allocate(os.environ['SOURCE_BRANCH'], os.environ['SOURCE_COMMIT'], config['version'], os.environ['CHANNEL'])
         write_json(ROOT/'build-release-reservation.json', info)
         emit(info)
     elif args.operation in ('stamp', 'commit'):
@@ -297,9 +325,15 @@ def main():
     else:
         sha, info = resolve(os.environ['RELEASE_BRANCH'])
         reuse = os.environ.get('BUILD_RUN_ID', '').strip()
+        line_reuse = reuse and identity.LINE.fullmatch(info['branch'])
+        if os.environ.get('GITHUB_REF') != 'refs/heads/'+info['branch'] or (os.environ.get('GITHUB_SHA') != sha and not line_reuse):
+            raise ValueError('Release workflow must run on the exact prepared release branch commit')
         if reuse and not re.fullmatch(r'[1-9][0-9]*', reuse):
             raise ValueError('Build run ID must be empty or a numeric Actions run ID')
-        build_run = claim(sha, info, reuse)
+        if identity.LINE.fullmatch(info['branch']) and not reuse:
+            build_run = os.environ['GITHUB_RUN_ID']
+        else:
+            build_run = claim(sha, info, reuse)
         write_json(ROOT/'build-release-selection.json', dict(commit=sha, buildRun=build_run, **info))
         emit(info, commit=sha, buildRun=build_run, reuse='true' if reuse else 'false')
 

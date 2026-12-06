@@ -28,7 +28,7 @@ class SdkBuilderTest {
     private String project() throws Exception {
         var fixtures = json.readTree(Path.of(System.getProperty("toolgate.fixtures")).toFile());
         var root = (ObjectNode) json.readTree(fixtures.path("SdkBuilderSave").path("source").asText());
-        root.put("id", "acme.orders").put("version", "0.1.0");
+        root.put("id", "acme.orders").put("version", "0.1.0").put("sdkVersion", JsonProject.sdkVersion());
         var tool = root.path("tools").get(1).deepCopy(); ((ObjectNode)tool).put("name", "items.get");
         root.putArray("tools").add(tool);
         return new String(JsonProject.parse(json.writeValueAsBytes(root)).source(), StandardCharsets.UTF_8);
@@ -115,11 +115,11 @@ class SdkBuilderTest {
     private DirectoryService.Actor editor(Store store) {
         store.transaction(tenant, true, tx -> {
             var before = tx.load(); var entries = new HashMap<>(before.entries());
-            TestSupport.put(entries, codec, Ids.Kind.USER, new ControlUser("editor", "SDK author", true, 1L)); GroupGraph.addDefault(entries, codec, Ids.Kind.USER, "editor");
+            TestSupport.put(entries, codec, Ids.Kind.USER, new ControlUser("editor", "SDK author", true, 1L, null, null, null)); GroupGraph.addDefault(entries, codec, Ids.Kind.USER, "editor");
             var conditions = new EnterpriseConditions(0L, 0L, List.of(), List.of(), List.of(), List.of(), false, false, null, null);
             var rule = new EnterpriseManagementRule(List.of("tool_builder.read", "tool_builder.build"), EnterpriseGroupType.TOOL_GROUP, new GroupSelection(List.of("default-tools"), false), List.of(), conditions, null);
             TestSupport.put(entries, codec, Ids.Kind.ROLE, new ControlRole("sdk-author", "SDK author", true, 1L, UserRole.ADMINISTRATOR, EnterpriseRoleType.MANAGEMENT, List.of(rule)));
-            TestSupport.put(entries, codec, Ids.Kind.TEAM, new ControlTeam("sdk-authors", "SDK authors", true, 1L, List.of("editor"), List.of("sdk-author")));
+            TestSupport.put(entries, codec, Ids.Kind.TEAM, new ControlTeam("sdk-authors", "SDK authors", true, 1L, List.of("editor"), List.of("sdk-author"),null));
             tx.save(before, new Directory(before.revision() + 1, entries)); return null;
         });
         return new DirectoryService(store, codec, 512, 1048576).portalActor(tenant, DirectoryService.digest("editor-session"), "editor");

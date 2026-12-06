@@ -63,13 +63,14 @@ public final class CorePackageInventory {
             if (!fields(entry).equals(PACKAGE_FIELDS)) throw new IOException("Invalid core package entry");
             String id = text(entry, "id"), version = text(entry, "version"), filename = text(entry, "artifact");
             text(entry, "project"); text(entry, "sdk");
-            if (!filename.matches("[A-Za-z0-9][A-Za-z0-9._+-]{0,250}\\.tgpkg") || !ids.add(id) || !files.add(filename)) throw new IOException("Duplicate or unsafe core package");
+            if (!filename.matches("[A-Za-z0-9][A-Za-z0-9._+-]{0,250}\\.olotool") || !ids.add(id) || !files.add(filename)) throw new IOException("Duplicate or unsafe core package");
             Path artifact = absolute.getParent().resolve(filename);
             byte[] bytes = read(artifact, PackageArchive.MAX_PACKAGE_BYTES);
             try {
                 String digest = sha256(bytes);
                 if (!digest.equals(text(entry, "artifactSha256"))) throw new IOException("Core package artifact digest mismatch");
-                var verified = PackageArchive.validate(bytes);
+                // A sealed core package may export triggers (ADR 058); uploading it is still gated by the triggers module.
+                var verified = PackageArchive.validate(bytes, true);
                 var manifest = JSON.readTree(verified.manifestBytes());
                 if (!id.equals(manifest.path("id").asText()) || !version.equals(manifest.path("version").asText())
                         || !JsonProject.sdkVersion().equals(manifest.path("sdk").path("version").asText())

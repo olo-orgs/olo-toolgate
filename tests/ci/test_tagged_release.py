@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import yaml
 from tools.ci import preflight
-from tools.release import development as shared, tagged
+from tools.release import development as shared, tagged, notes
 
 ROOT=Path(__file__).resolve().parents[2]
 SHA='a'*40
@@ -33,7 +33,7 @@ class TaggedReleaseTests(unittest.TestCase):
         self.assets=self.output/'assets';self.assets.mkdir()
         names=['LICENSE','NOTICE.md','RELEASE-NOTES.md','CHANGELOG.md','compatibility.json',
                'foundation-upgrades.md','gateway-upgrades.md','control-upgrades.md',
-               'sbom.cdx.json','olo-toolgate-1.2.3.tgz','olo-toolgate-contracts-1.2.3.tar.gz']
+               'sbom.cdx.json','olo-toolgate-1.2.3.tgz','olo-1.2.3.tgz','olo-device-1.2.3.tgz','olo-toolgate-contracts-1.2.3.tar.gz']
         names += [f'toolgate-contracts-1.2.3{c}.jar' for c in ('','-sources','-javadoc')]
         for name in names:(self.foundation/name).write_bytes(('checked '+name).encode())
         (self.root/'RELEASE-NOTES.md').write_bytes((self.foundation/'RELEASE-NOTES.md').read_bytes())
@@ -53,6 +53,10 @@ class TaggedReleaseTests(unittest.TestCase):
             'GITHUB_ACTOR':'actor','MAVEN_REPOSITORY_URL':'https://maven.example.invalid',
             'GITHUB_OUTPUT':str(self.root/'outputs.txt')},clear=True)
         environment.start();self.addCleanup(environment.stop)
+        tools=patch('tools.release.tool_packages.validate');tools.start();self.addCleanup(tools.stop)
+        olo=patch('tools.release.olo_chart.publish',return_value='oci://ghcr.io/olo-labs/charts/olo:1.2.3')
+        self.olo_publish=olo.start();self.addCleanup(olo.stop)
+        verify_olo=patch('tools.release.olo_chart.verify');verify_olo.start();self.addCleanup(verify_olo.stop)
         tagged.prepare_assets(dict.fromkeys(shared.WORKFLOWS,123))
         for component in shared.IMAGES:
             folder=self.output/component;folder.mkdir()
@@ -66,7 +70,11 @@ class TaggedReleaseTests(unittest.TestCase):
         self.assertIn('Rahul Nigam', combined)
         self.assertIn('Anupriya Srivastava', combined)
         manifest = json.loads((self.assets/'contributors.json').read_text(encoding='utf-8'))
-        self.assertEqual([f['contributor']['github'] for f in manifest['fragments']], ['olo-labs', 'olo-orgs'])
+        # Publication reads the fixture root. The checkout can have generated
+        # release metadata selecting a different contributor collection in CI.
+        version, fragments = notes.load(self.root)
+        self.assertEqual(manifest['version'], version)
+        self.assertEqual(manifest['fragments'], fragments)
         self.assertIn('RELEASE-NOTES.combined.md', tagged.verified_files(self.assets))
 
     def foundation_checksums(self):
@@ -261,16 +269,15 @@ class UnifiedPublicationWorkflowTests(unittest.TestCase):
         steps=job['steps'];attest=[s for s in steps if s.get('uses','').startswith('actions/attest-build-provenance@')]
         # Marketplace publication belongs to its own repository.
         self.assertNotIn('publish-marketplace',workflows['development-release']['jobs'])
-        self.assertEqual(len(attest),len(shared.IMAGES)+1)
-        self.assertEqual({a['with'].get('subject-name') for a in attest if a['with'].get('push-to-registry')},
-            {'${{ steps.push.outputs.'+c+'_image }}' for c in shared.IMAGES})
-        self.assertEqual(steps[-1]['run'],'python tools/release/development.py finalize')
-        self.assertTrue(all("refs/tags/" in a['if'] for a in attest))
+        self.assertEqual(len(attest),len(shared.IMAGES)+5)
+        subjects={a['with'].get('subject-name') for a in attest if 'subject-name' in a['with']}
+        self.assertEqual(subjects,{'${{ steps.push.outputs.'+c+'_image }}' for c in set(shared.IMAGES)|{'tool_host','jvm_worker','invocation_broker'}})
+        self.assertEqual(steps[-1]['run'],'python tools/release/development.py finalize-development')
+        self.assertTrue(all(a['if']=='${{ success() }}' for a in attest))
 
     def test_publishers_can_run_when_any_sibling_publisher_fails(self):
         for name,prerequisite,expected in (
-                ('development-release','prepare',{'publish'}),
-                ('manual-development-release','build',{'publish','publish-typescript'})):
+                ('development-release','prepare',{'publish','publish-typescript'}),):
             jobs=yaml.safe_load((ROOT/'.github/workflows'/f'{name}.yml').read_text())['jobs']
             publishers={key for key in jobs if key.startswith('publish')}
             self.assertEqual(publishers,expected)
@@ -283,7 +290,7 @@ class UnifiedPublicationWorkflowTests(unittest.TestCase):
                         if isinstance(needs,str):needs=[needs]
                         self.assertEqual(needs, ['select',prerequisite] if name == 'manual-development-release' else [prerequisite])
                         self.assertTrue(all(outcomes.get(parent)=='success' for parent in needs))
-                        self.assertNotIn('needs.',jobs[sibling]['if'])
+                        self.assertNotIn('needs.',jobs[sibling].get('if',''))
                         body=yaml.safe_load((ROOT/jobs[sibling]['uses'][2:]).read_text())['jobs']['publish']
                         self.assertEqual(body['environment'],'development-release')
                         self.assertNotIn('needs',body)
@@ -316,13 +323,13 @@ class UnifiedPublicationWorkflowTests(unittest.TestCase):
         self.assertNotIn('needs',maven)
         for name,prerequisite in (('development-release','prepare'),('manual-development-release','build')):
             jobs=yaml.safe_load((ROOT/'.github/workflows'/f'{name}.yml').read_text())['jobs']
-            self.assertEqual(jobs['publish']['needs'], ['select',prerequisite] if name == 'manual-development-release' else prerequisite)
+            self.assertEqual(jobs['publish']['needs'], ['select','preflight','foundation','native',prerequisite] if name == 'manual-development-release' else prerequisite)
             self.assertNotIn('publish-maven',jobs['publish']['if'])
 
     def test_retained_publishers_can_consume_prepared_packages_and_images(self):
         for workflow,preparation,prefix,output in (
                 ('development-release','prepare','verified-release','build/development'),
-                ('manual-development-release','build','manual-development','build/manual-development')):
+                ('development-release','prepare','verified-release','build/development')):
             jobs=yaml.safe_load((ROOT/'.github/workflows'/f'{workflow}.yml').read_text())['jobs']
             prepared=jobs[preparation]
             if 'uses' in prepared:

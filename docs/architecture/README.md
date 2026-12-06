@@ -1,10 +1,13 @@
-# Architecture
+# Current architecture
 
-- [Overview](overview.md): current authorization and execution model.
-- [Component map](component-map.md): ownership and boundaries.
-- [Trust boundaries](trust-boundaries.md) and [data flows](data-flows.md).
-- [Package model](package-model.md) and [desired/reported state](desired-vs-reported-state.md).
-- [Shared contracts](shared-contracts.md), [compatibility](compatibility.md) and [scalability](scalability.md).
-- [Repository layout](monorepo-layout.md) and [decision records](../adr/README.md).
+- [Overview](overview.md): authorization, execution and deployment.
+- [Component ownership and repository layout](component-map.md).
+- [Data flows](data-flows.md) and [trust boundaries](trust-boundaries.md).
+- [Workflow execution](workflows.md) and [triggers](triggers.md).
+- [Desired/reported state](desired-vs-reported-state.md) and [managed packages](../client/package-deployment.md).
+- [Contracts and generation](../development/schema-workflow.md).
+- [Matching artifacts and fresh schemas](compatibility.md).
 
-Component guides describe current support and limitations.
+These guides describe current behavior and limitations. Proposed changes belong
+in [unfinished plans](../plans/README.md). Review responsibility/trust changes in
+an issue and update the owning guide with the implementation.

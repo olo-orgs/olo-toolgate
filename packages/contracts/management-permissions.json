@@ -59,6 +59,9 @@
     "deviceEvidence": [
       "device_evidence.read"
     ],
+    "analytics": [
+      "audit.read"
+    ],
     "audit": [
       "audit.read"
     ],
@@ -106,6 +109,13 @@
     ],
     "mcp-servers": [
       "mcp_server.read"
+    ],
+    "kill-events": [
+      "kill.read"
+    ],
+    "triggers": [
+      "trigger.read",
+      "trigger.manage"
     ]
   },
   "resources": [
@@ -440,6 +450,15 @@
       ]
     },
     {
+      "id": "trigger",
+      "label": "Trigger",
+      "actions": [
+        "read",
+        "manage",
+        "subscribe"
+      ]
+    },
+    {
       "id": "tool_builder",
       "label": "Tool Builder",
       "actions": [
@@ -478,6 +497,16 @@
       "actions": [
         "recover"
       ]
+    },
+    {
+      "id": "kill",
+      "label": "Emergency Revocation",
+      "actions": [
+        "read",
+        "create",
+        "approve",
+        "recover"
+      ]
     }
   ],
   "actionLabels": {
@@ -511,7 +540,8 @@
     "write": "Write",
     "request": "Request execution",
     "recover": "Reviewed installation administration",
-    "register": "Register"
+    "register": "Register",
+    "manage": "Manage"
   },
   "directoryRoutes": [
     "users",

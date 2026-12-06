@@ -154,22 +154,75 @@ impl Control {
         reqwest::Identity::from_pem(pem.as_deref().ok_or("executor mTLS identity required")?)
             .map_err(|_| "invalid executor identity".into())
     }
+    pub(crate) fn revocation_origin(&self) -> Result<String, ControlError> {
+        olo_toolgate_tenant_identity::origin(&self.url)
+            .map_err(|_| ControlError::Unavailable("HTTPS revocation origin required".into()))?;
+        Ok(self.url.clone())
+    }
+    pub(crate) async fn kill_keys(
+        &self,
+    ) -> Result<olo_toolgate_contracts::v2::KillTrustDocument, ControlError> {
+        self.revocation_origin()?;
+        let bytes = self
+            .get_bytes("/api/control/v1/tool-hosts/kills/keys", 131072)
+            .await?;
+        olo_toolgate_tenant_identity::revocation::decode_trust_document(&bytes)
+            .map_err(|_| ControlError::Unavailable("Invalid kill trust document".into()))
+    }
+    pub(crate) async fn kill_state(&self, after: Option<u64>) -> Result<Vec<u8>, ControlError> {
+        self.revocation_origin()?;
+        // Two seconds leaves recovery and transport time within the connected teardown budget.
+        let path = after
+            .map(|epoch| {
+                format!("/api/control/v1/tool-hosts/kills/poll?afterEpoch={epoch}&waitMs=2000")
+            })
+            .unwrap_or_else(|| "/api/control/v1/tool-hosts/kills".into());
+        self.get_bytes(&path, 2 * 1024 * 1024).await
+    }
+    pub(crate) async fn kill_ack(&self, epoch: u64) -> Result<(), ControlError> {
+        self.kill_acknowledge(epoch, olo_toolgate_contracts::v2::KillDeliveryPath::Poll)
+            .await
+    }
+    pub(crate) async fn kill_acknowledge(
+        &self,
+        epoch: u64,
+        delivery_path: olo_toolgate_contracts::v2::KillDeliveryPath,
+    ) -> Result<(), ControlError> {
+        let _: serde_json::Value = self
+            .post_json(
+                "/api/control/v1/tool-hosts/kills/acknowledgements",
+                &olo_toolgate_contracts::v2::KillAcknowledgement {
+                    authorization_epoch: epoch,
+                    delivery_path,
+                },
+                &[],
+            )
+            .await?;
+        Ok(())
+    }
+    pub async fn effect_grant(
+        &self,
+        request: &olo_toolgate_contracts::v2::EffectGrantIssue,
+    ) -> Result<olo_toolgate_contracts::v2::EffectGrant, ControlError> {
+        self.post("/effects/authorize", request, None).await
+    }
+    pub async fn effect_sending(
+        &self,
+        request: &olo_toolgate_contracts::v2::EffectGrantDispatch,
+    ) -> Result<olo_toolgate_contracts::v2::EffectGrantDispatchAllowed, ControlError> {
+        self.post("/effects/sending", request, None).await
+    }
     pub async fn service_permit(
         &self,
-        invocation: &str,
-        fence: &str,
-        audience: olo_toolgate_contracts::ServiceAudience,
+        request: &olo_toolgate_contracts::ServicePermitIssue,
     ) -> Result<olo_toolgate_contracts::ServicePermit, ControlError> {
-        self.post(
-            "/service-permits/issue",
-            &olo_toolgate_contracts::ServicePermitIssue {
-                invocation_id: invocation.into(),
-                fencing_token: fence.into(),
-                audience,
-            },
-            None,
-        )
-        .await
+        self.post("/service-permits/issue", request, None).await
+    }
+    pub async fn service_sending(
+        &self,
+        request: &olo_toolgate_contracts::ServicePermitDispatch,
+    ) -> Result<olo_toolgate_contracts::ServicePermitDispatchAllowed, ControlError> {
+        self.post("/service-permits/sending", request, None).await
     }
     fn client(&self) -> reqwest::Client {
         self.client
@@ -203,6 +256,24 @@ impl Control {
         Ok(delivery.value)
     }
 
+    pub async fn heartbeat(
+        &self,
+        invocation_id: &str,
+        fencing_token: &str,
+    ) -> Result<olo_toolgate_contracts::v2::LeaseRenewal, ControlError> {
+        self.post(
+            &format!("/invocations/{invocation_id}/heartbeat"),
+            &olo_toolgate_contracts::v2::LeaseHeartbeat {
+                invocation_id: invocation_id.into(),
+                fencing_token: fencing_token.into(),
+                progress: None,
+                input_request: None,
+            },
+            Some(fencing_token),
+        )
+        .await
+    }
+
     pub async fn report(&self, report: &InvocationResultReport) -> Result<(), ControlError> {
         let _: serde_json::Value = self
             .post("/effects/report", report, Some(&report.fencing_token))
@@ -214,6 +285,20 @@ impl Control {
     pub async fn events(&self, batch: &RunEventBatch) -> Result<RunEventAck, ControlError> {
         let path = format!("/invocations/{}/events", batch.invocation_id);
         self.post(&path, batch, None).await
+    }
+
+    /// DETAILED Insights spans of an invocation this host ran (ADR 031 §9). Best-effort.
+    pub async fn spans(
+        &self,
+        invocation_id: &str,
+        batch: &olo_toolgate_contracts::v2::InsightsSpanBatch,
+    ) -> Result<olo_toolgate_contracts::v2::InsightsSpanAck, ControlError> {
+        self.post(
+            &format!("/invocations/{invocation_id}/insights/spans"),
+            batch,
+            None,
+        )
+        .await
     }
 
     /// Pull mode: the oldest call Control holds for this host, which the host now owns.

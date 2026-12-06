@@ -10,7 +10,7 @@ The same source code and the same package serve both. You never write MCP plumbi
 
 The guide uses Java. The [Python SDK](tool-sdk/python-sdk/README.md) implements
 the same authoring and execution path, with `toolgate init --lang python`.
-TypeScript and .NET follow the same specified contract
+TypeScript ([#242](https://github.com/olo-labs/olo-toolgate/issues/242)) and .NET ([#243](https://github.com/olo-labs/olo-toolgate/issues/243)) follow the same specified contract
 ([spec/authoring](tool-sdk/spec/authoring/README.md)).
 
 This file is also bundled in the published SDK: inside the `toolgate-sdk-api` jar as `META-INF/toolgate/TOOL-SDK-GUIDE.md`, and printed by `toolgate guide`.
@@ -37,7 +37,7 @@ This file is also bundled in the published SDK: inside the `toolgate-sdk-api` ja
 ## 1. How it fits together
 
 ```text
- your code ──► annotations ──► descriptors ──► .tgpkg package
+ your code ──► annotations ──► descriptors ──► .olotool package
                 (what the tool     (canonical JSON,    (code + descriptors,
                  needs)             digested)           digested, reproducible)
 
@@ -50,7 +50,7 @@ This file is also bundled in the published SDK: inside the `toolgate-sdk-api` ja
 ```
 
 - **Descriptors** are generated at compile time from your annotations. They describe each tool: its inputs and output, its effect on the world, the hosts and routes it may call, the secrets and settings it reads. A descriptor's SHA-256 is the tool's identity (`toolDescriptorDigest`). Change what a tool may do and its digest changes, so an administrator must approve the new version.
-- **A package** (`.tgpkg`) is a deterministic zip of your built code and its descriptors. The same sources give the same bytes on any machine.
+- **A package** (`.olotool`) is a deterministic zip of your built code and its descriptors. The same sources give the same bytes on any machine.
 - **Standalone mode** is a normal MCP server (protocol 2026-07-28 over stdio or Streamable HTTP). Your declarations are enforced as developer feedback.
 - **Governed mode** runs each call in a Tool Host from the exact package an administrator deployed. The host's broker makes every outbound request from the approved routes and adds the credentials itself; your code never sees an organisation's API keys.
 
@@ -81,8 +81,8 @@ cd orders
 |---|---|
 | `--id` | The package id, lower-case and dotted. Tool `greet` in package `acme.orders` has the ToolGate id `acme.orders/greet`, and is listed to standalone MCP clients as `orders.greet` (the last segment of the package id, a dot, the tool name). Default `example.<name>`. |
 | `--publisher` | Who publishes the package. |
-| `--lang` | The language; `java` today. |
-| `--build` | `gradle` (default) or `maven`. |
+| `--lang` | Choose `java` (default) or [`python`](tool-sdk/python-sdk/README.md). TypeScript and .NET have specifications only. |
+| `--build` | `gradle` (default for Java), `maven`, or `python` (default for Python). |
 | `--sdk-version`, `--sdk-repo` | Pin the SDK version or point at a repository holding it. |
 
 The starter gives you:
@@ -97,12 +97,23 @@ orders/
 └── README.md
 ```
 
+Follow `greet` through the generated project:
+
+| Step | Where to look | What to do |
+|---|---|---|
+| Method | `@ServerTool(name = "greet", ...)` in the starter class | Edit the annotated method to change the tool. |
+| Unit test | `greetUsesTheGreetingGlobal` in the starter test class | Edit or run the assertion for the returned greeting. |
+| Descriptor | `META-INF/toolgate/tools/greet.json` in the compiled JAR | Inspect the generated inputs and output. Change their declarations in the source. |
+| Package | `build/toolgate/orders-0.1.0.olotool` | Inspect the archive built by `toolgate pack`. Rebuild it after editing the source. |
+
+The [starter build](tool-sdk/cli/starters/java/gradle/build.gradle.kts.tmpl) applies the SDK plugin and pins descriptor generation.
+
 Then:
 
 ```sh
 toolgate dev      # serve the tools as an MCP server over stdio
 toolgate check    # compile, unit tests, and every @Example
-toolgate pack     # build/toolgate/orders-0.1.0.tgpkg
+toolgate pack     # build/toolgate/orders-0.1.0.olotool
 ```
 
 `descriptorGeneration` is pinned in the build so an SDK upgrade never changes your descriptors (and so their digests) until you choose to move it. It has no default; the build fails without it.
@@ -124,6 +135,12 @@ public class Orders {
     }
 }
 ```
+
+In the `greet` example, `arguments` supplies the caller’s `name` (`Ada`), and
+`expectedOutput` describes the returned record’s `text` (`Hello, Ada`).
+`toolgate check` runs the declared examples and compares the tool’s actual
+output with those expectations. If you change the greeting, this example
+can catch a mismatch even when the code still compiles. See the [Java authoring API](tool-sdk/spec/authoring/java.md).
 
 **The handler.** Parameters annotated with `@Param` become the tool's input schema, in order. `ToolContext` is optional and comes last. The return type becomes the output schema: a record, a POJO, a `Map<String, ?>`, or `ToolResult` when you want to write the MCP `content` yourself. A handler may also return `CompletionStage<R>`.
 
@@ -211,6 +228,7 @@ public class Orders {
 - **Pinning.** `spkiPins` on a destination trusts only servers whose certificate chain carries one of those keys.
 - **TCP.** `@TcpDestination` and `context.tcp().connect(id)` (or `socketFactory(id)` for drivers) reach a declared host and port only. TCP is standalone-only for now.
 - **Failures.** A non-2xx response raises `UpstreamError` (`UPSTREAM_4XX`, `UPSTREAM_5XX`); timeouts and connection problems are `UPSTREAM_TIMEOUT` and `UPSTREAM_CONNECTION`. The client never retries and never follows redirects.
+- **Correlation.** Under ToolGate, `context.invocation()` also gives `executionId()` (new for each retry), `attempt()`, and the caller's `toolCallId()`, `sessionId()` and `agentRunId()` (Python: `execution_id`, `attempt`, `tool_call_id`, `session_id`, `agent_run_id`). Use them in logs; never use them for decisions, because the caller declares the last three. To continue the caller's trace downstream, send `traceHeaders()` (Python: `trace_headers()`) on the call. They hold only W3C `traceparent` and `tracestate`, and the route must list those names in its `headers` allowlist. In standalone runs these accessors are empty and `attempt()` is 1.
 
 In development, point a destination at a local mock in `toolgate.dev.json`; a loopback host may use any port and plain `http://`:
 
@@ -220,7 +238,7 @@ In development, point a destination at a local mock in `toolgate.dev.json`; a lo
 
 ### Files on a device
 
-A `@ClientTool` runs on the device the caller selects, inside a sandbox with no host files. To read or write files there, declare it with `@DeviceFileAccess` and use `context.files()`: the device performs each operation for the tool, inside its one confined **files area** ([ADR 027](docs/adr/027-one-tool-protocol-device-files.md)).
+A `@ClientTool` runs on the device the caller selects, inside a sandbox with no host files. To read or write files there, declare it with `@DeviceFileAccess` and use `context.files()`: the device performs each operation for the tool, inside its one confined **files area** ([Device files area and the HotFolder package](docs/client/hotfolder.md)).
 
 ```java
 @ClientTool(name = "read_text", title = "Read a text file", description = "Reads a text file from the device.",
@@ -275,6 +293,13 @@ An undeclared code reaches the caller as `UNDECLARED_ERROR`. Stack traces never 
 
 State it honestly; an administrator sees it when approving the tool. If a `NON_IDEMPOTENT` or `UNKNOWN` tool loses its connection after sending a request, the result is `OUTCOME_UNKNOWN`, never a silent failure, because the effect may have happened.
 
+A Java tool that trims its supplied string can declare
+`effect = EffectSafety.READ_ONLY` on `@ServerTool`. For example,
+`"  Blue "` returns `"Blue"` by calling `text.strip()`. The operation
+needs neither a declared HTTP route nor device-file access. The effect
+describes what repeating the call does. Containment depends on the runtime
+and the capabilities actually granted to the package.
+
 **Business keys** make a non-idempotent call safe to repeat. Name the argument that carries the caller's key:
 
 ```java
@@ -310,6 +335,20 @@ try (ToolHarness tools = ToolHarness.builder()
 }
 ```
 
+The [starter test](tool-sdk/cli/starters/java/common/src/test/java/__PACKAGE__/__CLASS__Test.java.tmpl)
+isolates the greeting call:
+
+```java
+try (ToolHarness tools = ToolHarness.builder().global("Greeting", "Hi").build()) {
+    ToolResult result = tools.call("greet", Map.of("name", "Grace"));
+    assertEquals("Hi, Grace", result.output().path("text").asText());
+}
+```
+
+`Greeting` supplies a setting for this test. The map passes `name` to `greet` for
+one call. The assertion reads the returned `text` field and compares it with the
+expected greeting, `Hi, Grace`.
+
 - A route call no exchange answers fails with `ROUTE_REFUSED`, so a test proves exactly which calls a tool makes.
 - `RecordedExchange.fail(...)` injects connection failures, so you can test `OUTCOME_UNKNOWN` handling.
 - Exchanges can live in JSON files (`src/main/resources/exchanges/item-1.json`) and be attached to an `@Example` with `exchanges = "exchanges/item-1.json"`.
@@ -326,6 +365,11 @@ toolgate dev --http 127.0.0.1:8080    # Streamable HTTP at /mcp
 toolgate dev --digests                # print each tool's descriptor digest
 ```
 
+For a local greeting of `Hi`, change the `globals` entry in the generated
+[`toolgate.dev.json`](tool-sdk/cli/starters/java/common/toolgate.dev.json.tmpl) to
+`"globals": { "Greeting": "Hi" }`. Keep this file git-ignored so your machine’s
+development settings stay local when you share the project.
+
 To use it from an MCP client that launches servers over stdio, give the client this command, with the project directory as the working directory:
 
 ```json
@@ -339,7 +383,7 @@ To use it from an MCP client that launches servers over stdio, give the client t
 **In production, standalone:** the package's `artifacts/tool.jar` is one self-contained executable: your code, the SDK runtime and every dependency in a single fat jar. A machine needs only a Java 17+ runtime to run it.
 
 ```sh
-unzip -q build/toolgate/orders-0.1.0.tgpkg artifacts/tool.jar -d orders-pkg
+unzip -q build/toolgate/orders-0.1.0.olotool artifacts/tool.jar -d orders-pkg
 TOOLGATE_GLOBAL_GREETING=Hello \
 TOOLGATE_DESTINATION_ITEMSAPIHOST=items.example.com \
 TOOLGATE_SECRET_ITEMSAPIKEY=... \
@@ -358,9 +402,9 @@ Standalone mode is a plain MCP server: there is no enterprise audit, and the sta
 ## 12. Package
 
 ```sh
-toolgate pack                         # build/toolgate/<name>-<version>.tgpkg (Maven: target/toolgate/)
-toolgate validate build/toolgate/orders-0.1.0.tgpkg
-toolgate verify   build/toolgate/orders-0.1.0.tgpkg   # prints packageDigest
+toolgate pack                         # build/toolgate/<name>-<version>.olotool (Maven: target/toolgate/)
+toolgate validate build/toolgate/orders-0.1.0.olotool
+toolgate verify   build/toolgate/orders-0.1.0.olotool   # prints packageDigest
 ```
 
 `pack` runs your build, then writes a deterministic archive: the manifest, a canonical descriptor per tool, your executable and `CHECKSUMS.sha256`.
@@ -369,13 +413,31 @@ For Java the executable is `artifacts/tool.jar`, a fat jar of your jar and its w
 
 Optional files under `marketplace/` (`listing.json`, `README.md`, `CHANGELOG.md`, `icon.png`), `tests/self-tests.json` and `sbom/cyclonedx.json` in the staging directory are included as well.
 
+**Tool schema for training.** Beside the package, `pack` also writes `<name>-<version>.tool-schema.json`: each tool's name, description, `useWhen`, effect and parameters (type, description, required, default, enum and bounds), with the full input and output schemas. Training pipelines read it to generate tool-calling examples so a model learns to emit valid calls. Declare phrasing hints and example values on the tool itself, so they change with it: `@Training` and `@TrainingValues` in Java, `training(...)` and `TrainingValues` in Python, a `"training"` block in `toolgate.json`. The build checks them against the tool (a `{name}` placeholder must name an input, an example must suit its type) and generates `training/annotations.json`; they are copied into the schema under each tool's `annotations`:
+
+```java
+@ServerTool(name = "greet", title = "Greet", description = "Greets someone")
+@Training(phrasings = "Say hello to {name}", defaultPhrasings = "Say hello",
+        prompts = @TrainingPrompt(prompt = "Greet Ada", arguments = "{\"name\":\"Ada\"}"))
+public Greeting greet(@Param(description = "Who to greet") @TrainingValues(examples = {"Ada", "the team"}) String name) { ... }
+```
+
+**Model-validation prompts** test the trained model on requests it never saw: `@ModelValidation` (Java), `model_validation(...)` (Python), a `"modelValidation"` block (`toolgate.json`), each with `prompts` (request plus the exact expected arguments, a complete valid call) and `negatives` (requests that must call nothing). They are written under the tool's `modelValidation`, and the dataset builder keeps them out of the training data:
+
+```java
+@ModelValidation(prompts = @TrainingPrompt(prompt = "wave hi to Tomasz pls", arguments = "{\"name\":\"Tomasz\"}"),
+        negatives = "How do I write hello world in Rust?")
+```
+
+There is no hand-written annotations file: `pack` refuses one. See [tool-sdk/spec/authoring/training.md](tool-sdk/spec/authoring/training.md). The schema is not part of the package and does not change any digest. `toolgate schema <file.olotool>` writes it for any package you already have.
+
 Bump `version` in your build for every release you hand to an administrator. The same version with different contents is a different digest and will be treated as a new package.
 
 ## 13. Run it under ToolGate
 
 Under ToolGate your tool runs in a **Tool Host**, a device enrolled with Control that holds deployed packages and runs one process per call. Here is the path from package to a governed MCP call, as an administrator walks it in the console.
 
-1. **Upload.** *Server packages → Upload a package.* Control checks the archive rules, every checksum and every descriptor digest, then stores the exact bytes. Only the installation's Super Admin can upload. (API: `POST /api/control/v1/packages/uploads` with the `.tgpkg` as `application/vnd.ololabs.toolgate.package+zip`.)
+1. **Upload.** *Server packages → Upload a package.* Control checks the archive rules, every checksum and every descriptor digest, then stores the exact bytes. Only the installation's Super Admin can upload. (API: `POST /api/control/v1/packages/uploads` with the `.olotool` as `application/vnd.ololabs.toolgate.package+zip`.)
 2. **Deploy.** *Server packages → Deploy a version.* Pick the version and give a value for each global and each destination host setting (the console prefills them from the descriptors). Each new tool is added to the directory **disabled**, in the default Tool Group. Tool Hosts fetch the package and report the tools they can run. (API: `POST /api/control/v1/packages/deployments`.)
 3. **Enable.** *Tools → `acme.orders/greet` → Enable.* A reviewed change, approved by a second administrator.
 4. **Allow the package.** In the binding the tool runs under, add the `packageDigest` to the allowed packages and allow the `invoke` action. This is what lets *this exact build* run; a new build needs a new approval.

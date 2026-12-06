@@ -27,7 +27,9 @@ class ManualSourceTests(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def select(self, branch='feature/test', commit='latest', status='ahead'):
-        def api(path):
+        def api(path, **kwargs):
+            if path.startswith('contents/version.json'):
+                return {'content':base64.b64encode(b'{"version":"1.0.0","tag":"dev"}').decode()}
             if path.startswith('git/ref/'):
                 return {'object':{'sha':SHA}}
             if path.startswith('compare/'):
@@ -37,12 +39,16 @@ class ManualSourceTests(unittest.TestCase):
             return source.select(branch, commit)
 
     def test_any_valid_branch_gets_one_pinned_version_without_product_allocation(self):
-        for branch in ('main', 'release/1.0.0-beta.7', 'feature/test', 'bugfix/customer-123'):
+        for branch, version in [('main', '1.0.0-dev.42'), ('release/1.0.0-beta.7', '1.0.0-dev.42'),
+                                ('feature/test', '1.0.0-dev-branch-feature-test.42'),
+                                ('Bugfix/Customer_123', '1.0.0-dev-branch-bugfix-customer-123.42')]:
             with self.subTest(branch=branch), patch.object(source.prepare, 'create_tag') as reserve:
                 info = self.select(branch)
             self.assertEqual(info['sourceCommit'], SHA)
             self.assertEqual({info[k] for k in ('version','displayVersion','libraryVersion','binaryVersion','dockerTag')},
-                             {'1.0.0-dev.123456.1.g'+SHA[:12]})
+                             {version})
+            self.assertEqual(info['releaseTag'], 'v'+version)
+            self.assertEqual(info['branchAlias'], source.branch_key(branch))
             self.assertEqual(info['numericVersion'], '1.0.0.42')
             reserve.assert_not_called()
 
@@ -55,14 +61,14 @@ class ManualSourceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.select(commit=commit)
 
-    def test_branch_aliases_are_safe_distinct_and_attempts_get_fresh_versions(self):
+    def test_branch_aliases_are_safe_and_retries_reuse_the_build_version(self):
         self.assertNotEqual(source.branch_key('feature/a'), source.branch_key('feature-a'))
         self.assertRegex(source.branch_key('Feature/Hello.World'), r'^[a-z0-9-]+$')
         first = self.select()
         with patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
             second = self.select()
-        self.assertNotEqual(first['version'], second['version'])
-        self.assertNotEqual(first['releaseTag'], second['releaseTag'])
+        self.assertEqual(first['version'], second['version'])
+        self.assertEqual(first['releaseTag'], second['releaseTag'])
         with patch.dict(os.environ, GITHUB_RUN_NUMBER='65536'), self.assertRaises(ValueError):
             self.select()
 
@@ -70,7 +76,7 @@ class ManualSourceTests(unittest.TestCase):
         info = self.select()
         with patch.object(source, 'load', return_value=info):
             source.verify(info)
-            for key, value in [('sourceBranch','main'), ('commit','b'*40), ('version','9.0.0')]:
+            for key, value in [('sourceBranch','main'), ('commit','b'*40), ('version','9.0.0'), ('branchAlias','substituted')]:
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'differs'):
                     source.verify({**info, key:value})
             # Re-running failed jobs publishes the identity the first attempt selected.
@@ -128,7 +134,7 @@ class ManualSourceTests(unittest.TestCase):
             root = Path(temporary)/'source'; root.mkdir()
             exact = {'VERSION','LICENSE','NOTICE.md','CHANGELOG.md','RELEASE-NOTES.md','Cargo.toml','Cargo.lock',
                      'package.json','build.gradle.kts','package-lock.json','apps/admin-ui/package.json',
-                     'apps/browser-extension/manifest.json','deploy/helm/olo-toolgate/Chart.yaml',
+                     'apps/browser-extension/manifest.json','deploy/helm/olo-toolgate/Chart.yaml','deploy/helm/olo/Chart.yaml','deploy/helm/olo-device/Chart.yaml',
                      'tools/contracts/version.py','tools/contracts/generate.py'}
             names = subprocess.check_output(['git','ls-files','-z'], cwd=ROOT).decode().split('\0')
             for name in names:
@@ -171,8 +177,7 @@ class ManualSourceTests(unittest.TestCase):
         self.assertEqual(source_step['env']['SOURCE_COMMIT'],'latest')
         self.assertEqual(source_step['env']['SOURCE_BRANCH'],'${{ inputs.source_branch }}')
         image_condition=workflow('release-images')['jobs']['publish']['if']
-        self.assertIn("inputs.manual && github.event_name == 'workflow_dispatch'",image_condition)
-        self.assertIn("!inputs.manual && (github.ref == 'refs/heads/main'",image_condition)
+        self.assertEqual(image_condition,"github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')")
         self.assertEqual(workflow('release-typescript')['jobs']['publish']['if'],
                          "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')")
         self.assertNotIn('secrets', manual_flow['jobs']['native'])

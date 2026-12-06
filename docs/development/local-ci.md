@@ -6,6 +6,10 @@ actions and setup versions. Changing a workflow step changes the local run too.
 Changes inside existing validation scripts affect both callers. There is no
 separate local list of build/test commands.
 
+The local scan replay omits the exact reviewed hosted Java cache restore/save
+steps. It runs the same license audit using local dependency files and its local
+POM cache; it does not qualify GitHub cache storage or same-run artifact transfer.
+
 ## Setup
 
 Use Python 3.12 or newer and Docker running Linux containers. Install validation
@@ -124,10 +128,12 @@ The unified main workflow delegates production UI/browser checks to foundation.
 A standalone preflight replay includes its browser check using the reviewed
 `shared_checks=false` default. Main reuses foundation UI/test evidence for its
 image stage. Foundation runs one job per gate group: `foundation.python`,
-`foundation.ui`, `foundation.rust`, `foundation.examples` and `foundation.scans`
-replay locally. `foundation.browser`, `foundation.java`, `foundation.core-mcp` and
+`foundation.ui` and `foundation.scans`
+replay locally. `foundation.rust`, `foundation.examples`, `foundation.browser`, `foundation.java`, `foundation.core-mcp` and
 the `foundation.check` release gate consume the UI build or other stage artifacts
-from the same run, so they are reported as `staged` and unverified locally. The
+from the same run, so they are reported as `staged` and unverified locally.
+`foundation.starter-jvm` prepares the shared OCI package input and is classified
+as an artifact-producing job rather than a locally replayed gate. The
 `images.*` stages require same-run hosted artifacts and are reported as unverified
 locally. Legacy component bodies are compatibility-only and are
 not selected for replay; [the ownership map](ci-check-ownership.md) lists their

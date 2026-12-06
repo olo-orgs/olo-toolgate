@@ -4,7 +4,7 @@
 // GENERATED FILE — DO NOT EDIT DIRECTLY; tools/contracts/generate.py
 use serde::{Deserialize, Serialize};
 
-/// Contract set v2 models, side by side with v1 during migration.
+/// Current execution models and current transport model namespaces.
 pub mod v2;
 /// Server-verified administrator portal session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -19,6 +19,8 @@ pub struct AdminSession {
     pub tenant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_read_published_workflows: Option<bool>,
 }
 /// Immutable artifact identity; digest must be verified by consumers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +58,31 @@ pub struct BundlePublishRequest {
     pub grace_policy_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_of: Option<u64>,
+}
+/// Canonical BusinessKeyNamespace wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BusinessKeyNamespace {
+    #[serde(rename = "AGENT")]
+    Agent,
+    #[serde(rename = "DELEGATED_USER")]
+    DelegatedUser,
+    #[serde(rename = "TENANT")]
+    Tenant,
+}
+/// Reviewed admission key policy. Missing policy retains conservative legacy explicit-key behavior.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BusinessKeyPolicy {
+    pub required: bool,
+    pub namespace: BusinessKeyNamespace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_window_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_idempotency_window_ms: Option<u64>,
 }
 /// Durable caller-scoped cancellation acknowledgement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -394,6 +421,8 @@ pub struct ControlAgentGroup {
     pub revision: u64,
     pub agent_ids: Vec<String>,
     pub role_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_clearance: Option<ControlDataClearance>,
 }
 /// Bounded canonical directory cursor page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -426,6 +455,8 @@ pub struct ControlAudit {
     pub request_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<ControlAuditEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_lifecycle_evidence: Option<ControlTriggerLifecycleEvidence>,
 }
 /// Authorization facts of an invocation event as separate fields (OLO M4.4). Never arguments, payloads or credentials.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -480,6 +511,18 @@ pub enum ControlChangeKind {
     Update,
     #[serde(rename = "DELETE")]
     Delete,
+}
+/// Canonical ControlDataClearance wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlDataClearance {
+    #[serde(rename = "PUBLIC")]
+    Public,
+    #[serde(rename = "INTERNAL")]
+    Internal,
+    #[serde(rename = "CONFIDENTIAL")]
+    Confidential,
+    #[serde(rename = "RESTRICTED")]
+    Restricted,
 }
 /// Delegated human operation requires grant and delegation through this same Team and capability through this same Agent Group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -625,6 +668,14 @@ pub enum ControlErrorDetailCode {
     RequiredReviewsChange,
     #[serde(rename = "RATE_LIMITED")]
     RateLimited,
+    #[serde(rename = "BOUND_SERVICE_EFFECT_REQUIRED")]
+    BoundServiceEffectRequired,
+    #[serde(rename = "EFFECT_CONSENT_REQUIRED")]
+    EffectConsentRequired,
+    #[serde(rename = "EFFECT_CONSENT_MISMATCH")]
+    EffectConsentMismatch,
+    #[serde(rename = "EFFECT_CONSENT_EXHAUSTED")]
+    EffectConsentExhausted,
 }
 /// Explicit Tool Group to Device Group binding; one binding is selected per invocation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -850,6 +901,8 @@ pub struct ControlTeam {
     pub revision: u64,
     pub user_ids: Vec<String>,
     pub role_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_clearance: Option<ControlDataClearance>,
 }
 /// Cursor page; nextCursor is absent after the last item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -897,6 +950,16 @@ pub struct ControlToolPage {
     pub items: Vec<ControlTool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+}
+/// Scope, reason and resolved state changes for a trigger assignment lifecycle action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControlTriggerLifecycleEvidence {
+    pub action: v2::TriggerLifecycleAction,
+    pub scope_kind: String,
+    pub scope_ids: Vec<String>,
+    pub reason: String,
+    pub changes: Vec<v2::TriggerInstanceChange>,
 }
 /// Tenant-scoped users configuration record. Not a runtime credential or policy grant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1095,6 +1158,8 @@ pub struct EndpointCheckIn {
     pub adoption_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_tools: Option<Vec<LocalToolInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggers: Option<v2::TriggerSync>,
 }
 /// Endpoint identity foundation wire model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1112,6 +1177,8 @@ pub struct EndpointCheckInAck {
     pub task: Option<RemoteToolTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggers: Option<v2::TriggerSyncAck>,
 }
 /// Canonical EndpointConnectionAction wire values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1425,6 +1492,45 @@ pub enum EnterpriseApprovalType {
     #[serde(rename = "CONFIGURATION")]
     Configuration,
 }
+/// Canonical EnterpriseAttemptEffectScope wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnterpriseAttemptEffectScope {
+    #[serde(rename = "ADMISSION_ONLY")]
+    AdmissionOnly,
+    #[serde(rename = "QUALIFIED_BROKER_ONLY")]
+    QualifiedBrokerOnly,
+    #[serde(rename = "REVIEWER_WITNESSED")]
+    ReviewerWitnessed,
+    #[serde(rename = "LEGACY_UNKNOWN")]
+    LegacyUnknown,
+}
+/// Bounded attempt metadata; no bearer capabilities, raw input or target claim tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnterpriseAttemptHistory {
+    pub attempt_id: String,
+    pub ordinal: u64,
+    pub state: EnterpriseInvocationState,
+    pub consumed: bool,
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub evidence_count: u64,
+    pub scope: EnterpriseAttemptEffectScope,
+    pub manifest_sealed: bool,
+    pub manifest_effect_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
+    pub settled: bool,
+    pub grade: EnterpriseOutcomeGrade,
+}
+/// Exact closed-attempt scope attestation for independent maker/checker review; never execution authority.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnterpriseAttemptSettlementReview {
+    pub expected_outcome_revision: u64,
+    pub attempt_ids: Vec<String>,
+    pub no_further_effects: bool,
+}
 /// Saved authority, explicitly published signed snapshot and independently acknowledged device adoption are distinct states.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1654,6 +1760,51 @@ pub enum EnterpriseDecisionReason {
     #[serde(rename = "MANAGEMENT_DENIED")]
     ManagementDenied,
 }
+/// Canonical EnterpriseEffectFencing wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnterpriseEffectFencing {
+    #[serde(rename = "FENCED")]
+    Fenced,
+    #[serde(rename = "UNFENCED")]
+    Unfenced,
+}
+/// Canonical EnterpriseEffectGenerationState wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnterpriseEffectGenerationState {
+    #[serde(rename = "AUTHORIZED")]
+    Authorized,
+    #[serde(rename = "RELEASED")]
+    Released,
+    #[serde(rename = "SENDING")]
+    Sending,
+    #[serde(rename = "CONSUMED")]
+    Consumed,
+    #[serde(rename = "AMBIGUOUS")]
+    Ambiguous,
+    #[serde(rename = "COMPLETED")]
+    Completed,
+    #[serde(rename = "FAILED")]
+    Failed,
+    #[serde(rename = "CONFLICT")]
+    Conflict,
+}
+/// One immutable authorization-generation identity and its current evidence-derived state; response digests do not prove business-receipt equivalence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnterpriseEffectHistory {
+    pub effect_id: String,
+    pub generation: u64,
+    pub attempt_id: String,
+    pub route_id: String,
+    pub request_digest: String,
+    pub state: EnterpriseEffectGenerationState,
+    pub grade: EnterpriseOutcomeGrade,
+    pub fencing: EnterpriseEffectFencing,
+    pub observations: Vec<EnterpriseEvidenceObservation>,
+    pub evidence_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_digest: Option<String>,
+}
 /// Device-bound durable effect outcome and completed resource subset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1677,7 +1828,7 @@ pub struct EnterpriseEffectiveAccess {
     pub bindings: Vec<ControlExecutionBinding>,
     pub management_roles: Vec<ControlRole>,
 }
-/// Current group membership provenance with intact grants; candidate grants still require the complete request evaluation.
+/// Current group membership provenance with intact persisted grants and Control-derived super-admin- entitlements for live tenant Super Admins. Derived entitlements are not stored directory grants. Candidate grants still require the complete request evaluation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnterpriseEffectiveMembership {
@@ -1705,6 +1856,28 @@ pub struct EnterpriseEvaluation {
     pub amount_minor_units: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+}
+/// Canonical EnterpriseEvidenceObservation wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnterpriseEvidenceObservation {
+    #[serde(rename = "AUTHORIZATION_CONSUMED")]
+    AuthorizationConsumed,
+    #[serde(rename = "BROKER_RESPONSE")]
+    BrokerResponse,
+    #[serde(rename = "TARGET_OUTCOME")]
+    TargetOutcome,
+    #[serde(rename = "RECONCILER_LOOKUP")]
+    ReconcilerLookup,
+}
+/// Canonical EnterpriseExecutionCoverage wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnterpriseExecutionCoverage {
+    #[serde(rename = "NO_AUTHORITY_CONSUMED")]
+    NoAuthorityConsumed,
+    #[serde(rename = "MEDIATED_ONLY")]
+    MediatedOnly,
+    #[serde(rename = "UNMEDIATED_POSSIBLE")]
+    UnmediatedPossible,
 }
 /// Canonical EnterpriseExtractorKind wire values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1777,7 +1950,7 @@ pub struct EnterpriseHumanTarget {
     pub binding_id: String,
     pub device_id: String,
 }
-/// Durable exact binding and outcome state. OUTCOME_UNKNOWN never authorizes a blind retry.
+/// Durable exact binding and executor-reported state. operationOutcome, when present, is Control's independently derived business outcome; reported success alone never proves effects.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnterpriseInvocation {
@@ -1798,6 +1971,8 @@ pub struct EnterpriseInvocation {
     pub diagnostic_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconciliation: Option<ReconciliationMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_outcome: Option<EnterpriseOperationOutcome>,
 }
 /// Scoped durable effect states. A cursor does not disclose hidden rows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1817,6 +1992,10 @@ pub struct EnterpriseInvocationRequest {
     pub package_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downstream_idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_context: Option<v2::ExecutionContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_key_hash: Option<String>,
 }
 /// Canonical EnterpriseInvocationState wire values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1868,6 +2047,63 @@ pub enum EnterpriseMemberType {
     #[serde(rename = "DEVICE")]
     Device,
 }
+/// Bounded tenant export of current derived operation outcomes with grade, coverage and fencing counts. Ordered by operation id; never execution authority.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnterpriseOperationEvidenceExportPage {
+    pub items: Vec<EnterpriseOperationOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    pub exported_at_unix_ms: u64,
+}
+/// Authorized operation snapshot and bounded generation history; a changed source revision invalidates the cursor rather than silently mixing snapshots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnterpriseOperationHistoryPage {
+    pub operation: EnterpriseOperationOutcome,
+    pub attempts: Vec<EnterpriseAttemptHistory>,
+    pub effects: Vec<EnterpriseEffectHistory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    pub truncated: bool,
+}
+/// Control-derived business outcome; metadata never grants execution authority or automatic retry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnterpriseOperationOutcome {
+    pub operation_id: String,
+    pub state: EnterpriseOperationState,
+    pub revision: u64,
+    pub grade: EnterpriseOutcomeGrade,
+    pub coverage: EnterpriseExecutionCoverage,
+    pub journal_complete: bool,
+    pub attempt_count: u64,
+    pub effect_count: u64,
+    pub fenced_effect_count: u64,
+    pub unfenced_effect_count: u64,
+    pub unresolved_effect_count: u64,
+    pub unsettled_attempt_count: u64,
+    pub finalized: bool,
+    pub retryable: bool,
+    pub deduplication_assumed: bool,
+    pub updated_at_unix_ms: u64,
+}
+/// Canonical EnterpriseOperationState wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnterpriseOperationState {
+    #[serde(rename = "RUNNING")]
+    Running,
+    #[serde(rename = "OUTCOME_UNKNOWN")]
+    OutcomeUnknown,
+    #[serde(rename = "RECONCILIATION_REQUIRED")]
+    ReconciliationRequired,
+    #[serde(rename = "SUCCEEDED")]
+    Succeeded,
+    #[serde(rename = "PARTIAL")]
+    Partial,
+    #[serde(rename = "FAILED")]
+    Failed,
+}
 /// Scoped operational health and configured hard bounds. Snapshot lag never authorizes a cached effect.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1880,6 +2116,22 @@ pub struct EnterpriseOperationalStatus {
     pub clock_skew_ms: u64,
     pub authority_cache_grace_ms: u64,
     pub ready_probe_freshness_ms: u64,
+}
+/// Canonical EnterpriseOutcomeGrade wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnterpriseOutcomeGrade {
+    #[serde(rename = "TARGET_CONFIRMED")]
+    TargetConfirmed,
+    #[serde(rename = "BROKER_OBSERVED")]
+    BrokerObserved,
+    #[serde(rename = "HUMAN_RECONCILED")]
+    HumanReconciled,
+    #[serde(rename = "CONTROL_PROVEN")]
+    ControlProven,
+    #[serde(rename = "EXECUTOR_REPORTED")]
+    ExecutorReported,
+    #[serde(rename = "UNKNOWN")]
+    Unknown,
 }
 /// Short-lived audience-bound permit for one exact invocation and target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1961,6 +2213,8 @@ pub struct EnterpriseReconciliationRequest {
     pub evidence_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_settlement: Option<EnterpriseAttemptSettlementReview>,
 }
 /// Canonical EnterpriseReconciliationState wire values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2157,7 +2411,7 @@ pub struct EnterpriseVaultWrite {
     pub tool_group_id: String,
     pub device_group_id: String,
 }
-/// One complete path; Team and Agent Group identifiers cannot be mixed between witnesses.
+/// One complete tenant-scoped path; Team and Agent Group identifiers cannot be mixed between witnesses. A super-admin- prefixed grant identifier can denote a Control-derived live Super Admin entitlement rather than a persisted grant; its Team and current directory revision remain authoritative.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnterpriseWitness {
@@ -2289,7 +2543,7 @@ pub struct FleetDesiredSnapshot {
     pub generation: u64,
     pub assignments: Vec<FleetAssignment>,
 }
-/// Signed fleet lifecycle contract; organization deployment trust never grants runtime permission.
+/// Signed fleet lifecycle contract; organization deployment trust never grants runtime permission. A package carries at least one tool or trigger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FleetPackageDocument {
@@ -2302,6 +2556,8 @@ pub struct FleetPackageDocument {
     pub runtimes: Vec<ManagedRuntime>,
     pub tools: Vec<LocalToolRegistration>,
     pub self_tests: Vec<FleetSelfTest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggers: Option<Vec<FleetTriggerRegistration>>,
 }
 /// Signed fleet lifecycle contract; organization deployment trust never grants runtime permission.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2387,7 +2643,7 @@ pub struct FleetSelfTest {
     pub arguments: std::collections::BTreeMap<String, serde_json::Value>,
     pub expected_output: std::collections::BTreeMap<String, serde_json::Value>,
 }
-/// Signed fleet lifecycle contract; organization deployment trust never grants runtime permission.
+/// Signed fleet lifecycle contract; organization deployment trust never grants runtime permission. trigger-desired is the desired trigger document (ADR 058), signed by the same organization key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FleetSignatureHeader {
@@ -2400,6 +2656,17 @@ pub struct FleetSignatureHeader {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FleetSignedDocument {
     pub jws: String,
+}
+/// A trigger export of a released package (ADR 058): how a device runs it. The device fetches the full descriptor by digest and checks it against this signed digest and the signed desired document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FleetTriggerRegistration {
+    pub trigger_id: String,
+    pub package_digest: String,
+    pub trigger_descriptor_digest: String,
+    pub runtime_id: String,
+    pub entry_point: String,
+    pub file_access: LocalFileAccess,
 }
 /// Explicit RSA public trust key; no private material or implicit domain sharing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2545,6 +2812,8 @@ pub struct LocalToolInfo {
     pub input_schema: std::collections::BTreeMap<String, serde_json::Value>,
     pub tool_digest: String,
     pub package_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_key_policy: Option<BusinessKeyPolicy>,
 }
 /// One JSON stdin document; arguments never become process command strings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2662,6 +2931,26 @@ pub enum PackageState {
     #[serde(rename = "REVOKED")]
     Revoked,
 }
+/// Credential-free toolgate-http-request-v1 manifest of the exact prepared wire request. Never conveys authority on its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreparedHttpRequestManifest {
+    pub version: String,
+    pub profile_id: String,
+    pub profile_digest: String,
+    pub route_id: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u64,
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub content_type: String,
+    pub body_digest: String,
+    pub headers: std::collections::BTreeMap<String, serde_json::Value>,
+    pub auth_declaration_id: serde_json::Value,
+    pub credential_headers: Vec<String>,
+}
 /// Canonical ReconciliationMethod wire values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReconciliationMethod {
@@ -2721,13 +3010,15 @@ pub struct RemoteToolRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorCode>,
 }
-/// Gateway-private queued request/result response.
+/// Authorized queued executor report/result. operationOutcome separately records the Control-derived business outcome; reported DONE alone does not prove completion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoteToolResponse {
     pub record: RemoteToolRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<RemoteToolResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_outcome: Option<EnterpriseOperationOutcome>,
 }
 /// Exact leased execution response. Failed execution carries a sanitized error code.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2766,6 +3057,10 @@ pub struct RemoteToolSubmission {
     pub expires_at_unix_ms: u64,
     pub context: v2::RequestContext,
     pub invocation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_context: Option<v2::ExecutionContext>,
 }
 /// Bounded lease delivered only over device-authenticated polling; executable definitions are never accepted from an agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2777,6 +3072,12 @@ pub struct RemoteToolTask {
     pub expires_at_unix_ms: u64,
     pub invocation: EnterpriseInvocation,
     pub permit: EnterpriseSignedPermit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_context: Option<v2::ExecutionContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_spans: Option<bool>,
 }
 /// Observed package state, distinct from assigned desired state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2945,6 +3246,44 @@ pub struct ServiceAuthorizationEpoch {
 pub struct ServicePermit {
     pub jws: String,
 }
+/// Target-owned claim consumption. Replies are status only; local ownership controls execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicePermitClaimConsumption {
+    pub request: ServicePermitConsumption,
+    pub claim_token: String,
+}
+/// Recorded target claim reference; not an execution capability.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicePermitClaimReference {
+    pub auth_nonce: String,
+    pub claim_token: String,
+}
+/// Status only. Never grants execution authority; the target must own its shared local claim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicePermitClaimResult {
+    pub effect_id: String,
+    pub authorization_generation: u64,
+    pub status: ServicePermitClaimState,
+}
+/// Canonical ServicePermitClaimState wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServicePermitClaimState {
+    #[serde(rename = "CONSUMED")]
+    Consumed,
+    #[serde(rename = "CONSUMED_BY_OTHER_CLAIM")]
+    ConsumedByOtherClaim,
+    #[serde(rename = "COMPLETED")]
+    Completed,
+    #[serde(rename = "FAILED")]
+    Failed,
+    #[serde(rename = "AMBIGUOUS")]
+    Ambiguous,
+    #[serde(rename = "CONFLICT")]
+    Conflict,
+}
 /// Control-issued exact-request authorization for a downstream service; times are Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2966,6 +3305,11 @@ pub struct ServicePermitClaims {
     pub iat: u64,
     pub exp: u64,
     pub execution_nonce: String,
+    pub http_request_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_generation: Option<u64>,
 }
 /// Single-use downstream write permit was consumed under current authority.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2982,6 +3326,21 @@ pub struct ServicePermitConsumption {
     pub resources: Vec<ResourceDescriptor>,
     pub request_fingerprint: String,
     pub executor_key_sha256: String,
+    pub http_request_digest: String,
+}
+/// Direct-mTLS owner request for the single AUTHORIZED to SENDING transition before a bound OLO write. A repeated request never permits another send.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicePermitDispatch {
+    pub permit: ServicePermit,
+    pub broker_instance_id: String,
+    pub handler_id: String,
+}
+/// This owner won the single send transition; a lost response cannot be replayed into new authority.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicePermitDispatchAllowed {
+    pub authorized: bool,
 }
 /// Executor request for downstream authorization; scope comes exclusively from the admitted invocation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2990,6 +3349,29 @@ pub struct ServicePermitIssue {
     pub invocation_id: String,
     pub fencing_token: String,
     pub audience: ServiceAudience,
+    pub http_request_digest: String,
+    pub http_request_manifest: PreparedHttpRequestManifest,
+    pub invocation_permit: v2::SignedInvocationPermit,
+    pub broker_instance_id: String,
+    pub handler_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_key: Option<String>,
+}
+/// Authenticated target evidence, accepted after grant expiry without renewing authority.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicePermitTargetOutcome {
+    pub claim: ServicePermitClaimReference,
+    pub outcome: ServicePermitTargetOutcomeKind,
+    pub result_digest: String,
+}
+/// Canonical ServicePermitTargetOutcomeKind wire values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServicePermitTargetOutcomeKind {
+    #[serde(rename = "COMPLETED")]
+    Completed,
+    #[serde(rename = "FAILED")]
+    Failed,
 }
 /// Endpoint identity foundation wire model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3023,6 +3405,10 @@ pub struct ToolDefinition {
     pub output_schema: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconciliation: Option<ReconciliationMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_key_policy: Option<BusinessKeyPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dedupe_guarantees: Option<Vec<v2::RouteDedupeConfiguration>>,
 }
 /// Canonical UserRole wire values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3039,7 +3425,7 @@ impl ContractSet {
     pub fn current() -> Self {
         Self {
             name: "olo-toolgate-contracts".into(),
-            version: "0.10.0-dev".into(),
+            version: "1.0.0-dev.1".into(),
         }
     }
 }
@@ -3094,6 +3480,10 @@ pub const CANONICAL_SCHEMAS: &[(&str, &str)] = &[
         include_str!("../schemas/v1/local-tools.schema.json"),
     ),
     (
+        "https://schemas.ololabs.io/toolgate/v1/operation.schema.json",
+        include_str!("../schemas/v1/operation.schema.json"),
+    ),
+    (
         "https://schemas.ololabs.io/toolgate/v1/package.schema.json",
         include_str!("../schemas/v1/package.schema.json"),
     ),
@@ -3138,8 +3528,16 @@ pub const CANONICAL_SCHEMAS: &[(&str, &str)] = &[
         include_str!("../schemas/v2/discovery.schema.json"),
     ),
     (
+        "https://schemas.ololabs.io/toolgate/v2/effect-authorization.schema.json",
+        include_str!("../schemas/v2/effect-authorization.schema.json"),
+    ),
+    (
         "https://schemas.ololabs.io/toolgate/v2/identifiers.schema.json",
         include_str!("../schemas/v2/identifiers.schema.json"),
+    ),
+    (
+        "https://schemas.ololabs.io/toolgate/v2/insights.schema.json",
+        include_str!("../schemas/v2/insights.schema.json"),
     ),
     (
         "https://schemas.ololabs.io/toolgate/v2/invocation.schema.json",
@@ -3152,6 +3550,10 @@ pub const CANONICAL_SCHEMAS: &[(&str, &str)] = &[
     (
         "https://schemas.ololabs.io/toolgate/v2/mcp-proxy.schema.json",
         include_str!("../schemas/v2/mcp-proxy.schema.json"),
+    ),
+    (
+        "https://schemas.ololabs.io/toolgate/v2/native-files.schema.json",
+        include_str!("../schemas/v2/native-files.schema.json"),
     ),
     (
         "https://schemas.ololabs.io/toolgate/v2/package.schema.json",
@@ -3176,5 +3578,21 @@ pub const CANONICAL_SCHEMAS: &[(&str, &str)] = &[
     (
         "https://schemas.ololabs.io/toolgate/v2/settings.schema.json",
         include_str!("../schemas/v2/settings.schema.json"),
+    ),
+    (
+        "https://schemas.ololabs.io/toolgate/v2/trigger.schema.json",
+        include_str!("../schemas/v2/trigger.schema.json"),
+    ),
+    (
+        "https://schemas.ololabs.io/toolgate/v2/workflow-bundle.schema.json",
+        include_str!("../schemas/v2/workflow-bundle.schema.json"),
+    ),
+    (
+        "https://schemas.ololabs.io/toolgate/v2/workflow-decision.schema.json",
+        include_str!("../schemas/v2/workflow-decision.schema.json"),
+    ),
+    (
+        "https://schemas.ololabs.io/toolgate/v2/workflow.schema.json",
+        include_str!("../schemas/v2/workflow.schema.json"),
     ),
 ];

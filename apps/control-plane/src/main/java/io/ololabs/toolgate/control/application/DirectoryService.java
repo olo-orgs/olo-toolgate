@@ -50,7 +50,7 @@ public final class DirectoryService {
     public Store.Reply export(Actor actor,boolean yaml) {actor.requireAdmin();return store.transaction(actor.tenant(),false,tx->{var d=tx.load();management.requireAll(d,actor.userId(),"configuration_backup.export",System.currentTimeMillis());
         var entries=new HashMap<Ids.RecordId,Directory.Entry>();var users=new TreeSet<String>();
         for(var e:d.entries().values()){if(!exported(e.id().kind()))continue;
-            if(e.id().kind()==Kind.TEAM){var t=codec.model(e.document(),ControlTeam.class);users.addAll(t.userIds());entries.put(e.id(),codec.entry(Kind.TEAM,codec.json(new ControlTeam(t.id(),t.name(),t.enabled(),t.revision(),List.of(),t.roleIds()))));continue;}
+            if(e.id().kind()==Kind.TEAM){var t=codec.model(e.document(),ControlTeam.class);users.addAll(t.userIds());entries.put(e.id(),codec.entry(Kind.TEAM,codec.json(new ControlTeam(t.id(),t.name(),t.enabled(),t.revision(),List.of(),t.roleIds(),t.dataClearance()))));continue;}
             for(var r:e.references())if(r.kind()==Kind.USER)users.add(r.value());entries.put(e.id(),e);}
         var fields=new HashMap<String,Object>();
         if(management.globallyAllowed(d,actor.userId(),"server_configuration.read",System.currentTimeMillis())&&management.globallyAllowed(d,actor.userId(),"device_configuration.read",System.currentTimeMillis())){var s=new ServerSettingsService(null,codec,ClientCheckInPolicy.QUICKSTART).current(tx);if(s.deviceApproval().ownerUserId()!=null)users.add(s.deviceApproval().ownerUserId());fields.put("settings",new io.ololabs.toolgate.contracts.v2.ControlServerSettingsPatch(s.gateway(),s.deviceApproval(),s.configuration()));}
@@ -84,12 +84,23 @@ public final class DirectoryService {
      *  delete one, never create one or change what it runs, so no script can add a tool outside the package path. */
     private void packaged(Kind kind,Directory.Entry old,Directory.Entry input,String operation){
         if(kind!=Kind.TOOL&&kind!=Kind.EXTRACTOR)return;
-        if(operation.equals("CREATE")||operation.equals("UPDATE")&&!Set.of("enabled").containsAll(changedFields(old,input)))
-            throw new Failure(ErrorCode.VALIDATION,422,"Tools and extractors come only from installed packages; only enabled can change here");
+        boolean guaranteeOnly=false;
+        if(kind==Kind.TOOL&&operation.equals("UPDATE")&&old!=null&&input!=null){
+            var before=((com.fasterxml.jackson.databind.node.ObjectNode)codec.value(old.document())).deepCopy();
+            var after=((com.fasterxml.jackson.databind.node.ObjectNode)codec.value(input.document())).deepCopy();
+            before.remove(List.of("enabled","revision"));after.remove(List.of("enabled","revision"));
+            ((com.fasterxml.jackson.databind.node.ObjectNode)before.path("definition")).remove("targetDedupeGuarantees");
+            ((com.fasterxml.jackson.databind.node.ObjectNode)after.path("definition")).remove("targetDedupeGuarantees");
+            guaranteeOnly=before.equals(after);
+        }
+        if(operation.equals("CREATE")||operation.equals("UPDATE")&&!Set.of("enabled").containsAll(changedFields(old,input))&&!guaranteeOnly)
+            throw new Failure(ErrorCode.VALIDATION,422,"Tools and extractors come only from installed packages; only enabled or reviewed target guarantees can change here");
     }
     /** Shared field/action authorization for direct changes and configuration imports. */
     private void authorizeMutation(Actor actor,Store.Session tx,Directory before,Directory.Entry old,Directory.Entry input,String operation){
         var kind=(input==null?old:input).id().kind();var action=mutationAction(kind,old,input,operation);
+        if(kind==Kind.USER&&input==null&&old.id().value().equals(actor.userId()))throw new Failure(ErrorCode.CONFLICT,409,
+            old.id().value().equals(tx.bootstrapAdminUserId())?"The login created during setup cannot be deleted":"You cannot delete your own user");
         require(actor,tx,before,action,input==null?old:input);if(old!=null)require(actor,tx,before,action,old);
             if(GroupGraph.group(kind)&&input!=null) {
                 // Membership and role changes require authority over every affected source/destination group.
@@ -182,7 +193,7 @@ public final class DirectoryService {
             var members=new LinkedHashSet<String>();var old=before.entries().get(team.id());if(old!=null)members.addAll(GroupGraph.members(old,codec));members.addAll(GroupGraph.members(team,codec));
             for(var r:resolved.teams().entrySet()){if(r.getValue().contains(team.id().value()))members.add(r.getKey());else if(input.removeUnlistedMemberships()&&!GroupGraph.protectedDefault(team.id()))members.remove(r.getKey());}
             for(var r:resolved.teams().values())for(var id:r)if(!entries.containsKey(Kind.TEAM.id(id)))throw Failure.validation();
-            if(!List.copyOf(members).equals(GroupGraph.members(team,codec))){var t=codec.model(team.document(),ControlTeam.class);var next=codec.entry(Kind.TEAM,codec.json(new ControlTeam(t.id(),t.name(),t.enabled(),t.revision(),List.copyOf(members),t.roleIds())));entries.put(team.id(),old!=null&&old.document().equals(codec.revision(next,old.revision()).document())?old:codec.revision(next,old==null?1:old.revision()+1));}
+            if(!List.copyOf(members).equals(GroupGraph.members(team,codec))){var t=codec.model(team.document(),ControlTeam.class);var next=codec.entry(Kind.TEAM,codec.json(new ControlTeam(t.id(),t.name(),t.enabled(),t.revision(),List.copyOf(members),t.roleIds(),t.dataClearance())));entries.put(team.id(),old!=null&&old.document().equals(codec.revision(next,old.revision()).document())?old:codec.revision(next,old==null?1:old.revision()+1));}
         }
         for(var e:List.copyOf(entries.values()))if(e.id().kind()==Kind.USER&&GroupGraph.memberships(new Directory(before.revision(),entries),codec,Kind.USER,e.id().value(),false).isEmpty())GroupGraph.addDefault(entries,codec,Kind.USER,e.id().value());
     }
@@ -212,7 +223,7 @@ public final class DirectoryService {
                 if(node.has("userIds")&&e.id().kind()==Kind.TEAM){var ids=new LinkedHashSet<String>();node.get("userIds").forEach(id->ids.add(mapped.getOrDefault(id.asText(),id.asText())));var array=node.putArray("userIds");ids.forEach(array::add);}}
             var entry=codec.entry(e.id().kind(),codec.json(node));entries.put(entry.id(),entry);
         }
-        for(var id:placeholders){var user=codec.entry(Kind.USER,codec.json(new ControlUser(id,id,false,1L)));entries.putIfAbsent(user.id(),user);}
+        for(var id:placeholders){var user=codec.entry(Kind.USER,codec.json(new ControlUser(id,id,false,1L, null, null, null)));entries.putIfAbsent(user.id(),user);}
         var settings=input.settings();var approval=settings==null?null:settings.deviceApproval();
         if(approval!=null&&approval.ownerUserId()!=null&&mapped.containsKey(approval.ownerUserId()))settings=new io.ololabs.toolgate.contracts.v2.ControlServerSettingsPatch(settings.gateway(),new io.ololabs.toolgate.contracts.v2.DeviceApproval(approval.autoApprove(),approval.durationMs(),mapped.get(approval.ownerUserId())),settings.configuration());
         return new Resolved(entries,teams,settings);
@@ -230,13 +241,13 @@ public final class DirectoryService {
             lifecycle(tx,old,next);var entries=new HashMap<>(before.entries());entries.put(next.id(),next);var after=validated(tx,before,before.revision()+1,entries);tx.save(before,after);auditChanges(tx,actor,before,after,requestId,"WORKLOAD_CREDENTIAL_ROTATE",hash);
             var chain=new ArrayList<io.ololabs.toolgate.contracts.v2.ActorHop>();for(var parent=b.parentBindingId();parent!=null;){var p=codec.model(after.entries().get(Kind.WORKLOAD_BINDING.id(parent)).document(),ControlWorkloadBinding.class);chain.addFirst(new io.ololabs.toolgate.contracts.v2.ActorHop(p.agentId(),p.id()));parent=p.parentBindingId();if(chain.size()>8)throw Failure.conflict();}
             var binding=codec.model(next.document(),ControlWorkloadBinding.class);
-            var execution=request.bindingId()!=null?request.bindingId():executionBinding(after,b.agentId());
+            var execution=request.bindingId()!=null?request.bindingId():executionBinding(codec,after,b.agentId());
             var context=new io.ololabs.toolgate.contracts.v2.RequestContext(id,actor.tenant().value(),b.mode(),io.ololabs.toolgate.contracts.v2.CredentialKind.STATIC_TOKEN,null,delegated?b.delegatedUserId():null,b.agentId(),id,chain,delegated?session:null,binding.credentialEpoch(),null,null,execution,request.credentialSha256());
             var reply=new Store.Reply(200,codec.json(new ControlWorkloadCredentialResult(binding,context)),binding.revision());tx.remember(actor.id(),key,hash,reply);return reply;
         });
     }
     /** The one enabled execution binding that the agent groups' CAPABILITY or SERVICE grants select, or null when none or several do. */
-    private String executionBinding(Directory d,String agent) {
+    static String executionBinding(Codec codec,Directory d,String agent) {
         var groups=GroupGraph.memberships(d,codec,Kind.AGENT,agent,true);var result=new TreeSet<String>();
         for(var g:d.entries().values())if(g.id().kind()==Kind.GRANT&&g.enabled()){var grant=codec.model(g.document(),ControlAccessGrant.class);if(grant.sourceType()!=EnterpriseSourceType.AGENT_GROUP||!groups.contains(grant.sourceId())||grant.purpose()!=EnterpriseGrantPurpose.CAPABILITY&&grant.purpose()!=EnterpriseGrantPurpose.SERVICE)continue;
             for(var e:d.entries().values())if(e.id().kind()==Kind.BINDING&&e.enabled()){var x=codec.model(e.document(),ControlExecutionBinding.class);if(EnterpriseEvaluator.selected(grant.scope().toolGroups(),x.toolGroupId())&&EnterpriseEvaluator.selected(grant.scope().deviceGroups(),x.deviceGroupId()))result.add(x.id());}}

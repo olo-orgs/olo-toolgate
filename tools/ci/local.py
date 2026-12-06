@@ -28,16 +28,26 @@ IMAGE = 'olo-toolgate-local-ci:runner'
 
 # Coverage policy, NOT a second list of commands. New jobs require a decision.
 POLICY = {
+    'artifacthub.metadata': 'publication',
+    'quality-summary.reports': 'hosted-report',
+    'zero-trust-scorecard.scorecard': 'hosted-diagnostics',
     'create-release-branch.prepare': 'publication',
     'build-release.select': 'publication',
     'build-release.collect': 'artifacts',
+    'build-release.claim': 'publication',
     'build-release.publish': 'publication',
     'admission.admit': 'admission',
+    # A read-only PR gate requires hosted base/head event SHAs; its policy is
+    # covered offline by test_pr_policy, not replayed as a build/publication job.
+    'pr-policy.contribution-policy': 'admission',
     'preflight.metadata': 'replay',
     'foundation.python': 'replay',
     'foundation.ui': 'replay',
-    'foundation.rust': 'replay',
-    'foundation.examples': 'replay',
+    'foundation.rust': 'staged',
+    'foundation.starter-jvm': 'artifacts',
+    'foundation.examples': 'staged',
+    'foundation.trigger-package-sdk': 'staged',
+    'foundation.trigger-package-tests': 'staged',
     'foundation.scans': 'replay',
     'foundation.browser': 'staged',
     'foundation.java': 'staged',
@@ -50,7 +60,9 @@ POLICY = {
     'images.device': 'artifacts',
     'images.secured-device': 'artifacts',
     'images.langchain': 'artifacts',
+    'images.langgraph-runtime': 'artifacts',
     'images.build': 'artifacts',
+    'images.package': 'artifacts',
     'images.verify': 'artifacts',
     'gateway.container-and-replicas': 'legacy',
     'policy.enterprise-access': 'legacy',
@@ -64,7 +76,7 @@ POLICY = {
     'release-typescript.publish': 'publication',
     'development-release.prepare': 'publication',
     'development-release.publish': 'publication',
-    'development-release.publish-marketplace': 'publication',
+    'development-release.publish-typescript': 'publication',
     'manual-development-release.native': 'native',
     'manual-development-release.select': 'publication',
     'manual-development-release.prepare': 'artifacts',
@@ -74,7 +86,9 @@ POLICY = {
     'manual-development-release.publish-marketplace': 'publication',
 }
 REASONS = {
-    'python-matrix': 'Requires the hosted Python 3.10–3.14 and Linux, Windows and macOS matrix; foundation also runs the SDK tests locally on Python 3.12.',
+    'hosted-diagnostics': 'Hosted scorecard artifact and Actions summary publication; execute tools/security/scorecard.py --execute locally. Missing case adapters are explicit acceptance gaps, never a passing security gate.',
+    'hosted-report': 'Reporting-only coverage collection and Sonar upload use hosted repository variables, optional secrets and Actions summaries; collector helpers can run independently locally.',
+    'python-matrix': 'Requires the hosted Python 3.10â€“3.14 and Linux, Windows and macOS matrix; foundation also runs the SDK tests locally on Python 3.12.',
     'legacy': 'Compatibility-only reusable body; the unified main pipeline owns these checks in foundation and images, so local default replay does not repeat them.',
     'admission': 'Shared admission logic is tested offline by tests/ci; GitHub event routing and repository variables require hosted validation.',
     'native': 'Requires all six native VMs and system service/installer support.',
@@ -205,10 +219,34 @@ def inventory(workflows):
 
 def replay_body(key, document, job):
     body = copy.deepcopy(job)
+    # Hosted download caches are an optimization, not a local scan prerequisite.
+    # Strip only these exact reviewed steps; altered/new steps still need review.
+    if key == 'foundation.scans':
+        restore = dict(name='Restore Java dependency downloads', id='java-downloads',
+                       **{'uses': './.github/actions/java-dependency-cache',
+                          'with': dict(scope='foundation-scans', seed='true', enabled='${{ !inputs.development_source }}',
+                                       **{'seed-artifact': 'java-downloads-core-mcp'})})
+        save = dict(name='Save Java dependency downloads',
+                    **{'continue-on-error': True,
+                       'if': "${{ always() && !cancelled() && !inputs.development_source && (inputs.source_sha == '' || inputs.source_sha == github.sha) && steps.java-downloads.outputs.key != '' }}",
+                       'uses': './.github/actions/java-dependency-cache',
+                       'with': dict(scope='foundation-scans', mode='save', key='${{ steps.java-downloads.outputs.key }}')})
+        body['steps'] = [step for step in body.get('steps', []) if step not in (restore, save)]
+    # Hosted release builds read their immutable preparation record. Local job
+    # replay derives versions solely from the checkout, without a GitHub token.
+    for step in body.get('steps', []):
+        if (step.get('name') == 'Derive build versions from version.json'
+                and step.get('run') == 'python -m pip install -r tools/release/notes-requirements.txt\npython tools/release/config.py\n'
+                and step.get('env') == {'GH_TOKEN': '${{ github.token }}'}):
+            del step['env']
     if key.startswith('foundation.'):
         if body.get('env', {}).get('TOOLGATE_BUILD') == "${{ inputs.build_number || 'local' }}":
             body['env']['TOOLGATE_BUILD'] = 'local'
         # A local foundation replay always validates the current checkout.
+        overlay = dict(uses='actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093',
+                       **{'if':'${{ inputs.development_source }}',
+                          'with':dict(name='manual-development-source',path='.')})
+        body['steps']=[step for step in body.get('steps',[]) if step != overlay]
         for step in body.get('steps', []):
             if step.get('uses', '').startswith('actions/checkout@'):
                 if step.get('with', {}).get('ref') == '${{ inputs.source_sha || github.sha }}':

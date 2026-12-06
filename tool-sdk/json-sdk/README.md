@@ -1,7 +1,7 @@
 # JSON Tool SDK
 
 Author a tool as a `toolgate.json` project, compile it through the Java SDK and
-produce the same `.tgpkg` package used by Java projects. JSON is an authoring
+produce the same `.olotool` package used by Java projects. JSON is an authoring
 language; the host never interprets this file during an invocation.
 
 Build the distribution from the repository:
@@ -16,6 +16,12 @@ project must match the installed distribution. Install this distribution on
 the build worker too; Builder must call `JsonSdk.stage/check/pack/sourceArchive`
 through its worker, without its own source generator or packager.
 
+Builder package reproducibility is checked against the standalone API loaded from
+that same installed distribution. Control's Quarkus dependencies are a separate
+closure and must not be substituted for the SDK's packaged runtime libraries.
+The verification compares complete package and source-export bytes and retains
+worker deadline and workspace-cleanup checks.
+
 ```text
 toolgate-json-sdk check ./my-tool
 toolgate-json-sdk pack ./my-tool
@@ -29,12 +35,13 @@ builds first and starts the generated SDK runtime in development mode. Only
 server-eligible exports are discoverable in standalone mode. Use ToolHarness
 or an authorized governed device runtime to test client declarations.
 
-Example project:
+Example project (replace `sdkVersion` with your installed SDK version; the
+repository series and channel are defined in [version.json](../../version.json)):
 
 ```json
 {
   "schemaVersion": 1,
-  "sdkVersion": "0.10.0-dev",
+  "sdkVersion": "1.0.0-dev.1",
   "id": "acme.greetings",
   "name": "Greetings",
   "publisher": "acme",
