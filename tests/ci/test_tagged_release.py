@@ -19,7 +19,7 @@ from tools.release import development as shared, tagged, notes
 
 ROOT=Path(__file__).resolve().parents[2]
 SHA='a'*40
-REPO='olo-labs/olo-toolgate'
+REPO='olo-labs/olo'
 
 
 class TaggedReleaseTests(unittest.TestCase):
@@ -246,7 +246,7 @@ class TaggedReleaseTests(unittest.TestCase):
 
 class UnifiedPublicationWorkflowTests(unittest.TestCase):
     def test_portal_and_standard_urls_are_routed_but_invalid_urls_fail(self):
-        for url in ('https://maven.pkg.github.com/olo-labs/olo-toolgate','https://maven.example.invalid/releases',
+        for url in ('https://maven.pkg.github.com/olo-labs/olo','https://maven.example.invalid/releases',
                     'https://central.sonatype.com/api/v1/publisher/upload'):
             with patch.dict(os.environ,{'MAVEN_REPOSITORY_URL':url}):shared.validate_maven_repository()
         for url in ('https://central.sonatype.com','https://central.sonatype.com/api/v1/publisher/status','https://s01.oss.sonatype.org',
@@ -257,8 +257,10 @@ class UnifiedPublicationWorkflowTests(unittest.TestCase):
 
     def test_one_tag_entry_and_one_environment_preserve_all_attestations(self):
         workflows={p.stem:yaml.safe_load(p.read_text()) for p in (ROOT/'.github/workflows').glob('*.yml')}
-        automatic=[name for name,doc in workflows.items() if 'push' in doc.get('on',{})]
-        self.assertEqual(automatic,['ci'])
+        automatic = {name for name, doc in workflows.items() if 'push' in doc.get('on', {})}
+        self.assertEqual(automatic, {'ci', 'fork-ci'})
+        for name in automatic:
+            self.assertEqual(workflows[name]['on']['push'], {'branches': ['**']})
         self.assertEqual(set(workflows['tenant-qualification']['on']),{'workflow_dispatch'})
         self.assertNotIn('release-foundation',workflows)
         for name in ('control','gateway','quickstart'):

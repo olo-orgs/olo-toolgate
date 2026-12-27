@@ -80,6 +80,16 @@ Calling `hello` without arguments uses the default name `World`. If the returned
 `message` differs, `unittest` reports `FAIL: test_hello` and shows the expected and
 actual values at the assertion in `tests/test_tools.py`.
 
+To inspect this call, open the generated project in a Python debugger with the
+SDK installed and the project’s `src` directory on the import path. Put a
+breakpoint on the first statement inside `hello` in
+`src/<your_package>/__init__.py`. Launch `tests/test_tools.py` under the
+debugger with worker-thread debugging enabled. When `test_hello` calls the harness, inspect `name` (it defaults
+to `"World"`) and `context.globals.get_str("Prefix")` (it defaults to
+`"Hello"`). Continue to the assertion to compare the returned message.
+Use the debugger’s variable inspector so the handler writes no debug output
+to the MCP protocol stream.
+
 The [starter `lookup` handler](../cli/starters/python/common/src/__PYTHON_PACKAGE__/__init__.py.tmpl) declares `id` with the pattern `^[0-9]+$`. In a starter test, use a value outside that pattern to exercise validation:
 
 ```python
@@ -102,6 +112,13 @@ extracts its contents to a private temporary directory so native extensions work
 Sorted ZIP entries and fixed timestamps make repeated builds reproducible for
 the same sources, lockfile, wheels, SDK and toolchain.
 Install `toolgate-sdk[build]` when building projects with locked third-party dependencies.
+
+For a Python starter named `hello` at version `0.1.0`, run `toolgate pack` in the
+project directory. In **Server packages → Upload a package**, select
+`build/toolgate/hello-0.1.0.olotool`. The sibling
+`hello-0.1.0.tool-schema.json` describes the tool inputs and outputs for training.
+`build/toolgate/staging/` holds intermediate files used to assemble the archive,
+including its manifest and Python executable. See the [CLI packaging guide](../cli/README.md#packing).
 
 With `TOOLGATE_PROTOCOL=2`, the executable runs one governed invocation with
 the executor's ID/deadline. It emits LOG/PROGRESS/RESULT and exchanges

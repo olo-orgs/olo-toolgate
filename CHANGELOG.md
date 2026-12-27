@@ -2,6 +2,33 @@
 
 ## 1.0.0-dev.1
 
+- Repair the UI lockfile to use patched parse5 8.1.1 and its entities 9 dependency,
+  retaining the current Vite 8.4.4 pin.
+
+- Patch composed images with Go 1.27.5, x/net 0.64.0, Docker CLI 29.10.2
+  and fixed Ubuntu login/passwd packages; keep vulnerability scans blocking.
+
+- Update Vite to 8.4.4 and the TypeScript authoring SDK to patched Zod 4.6.7.
+  Accept only current Zod schemas, with explicit INT/LONG constructors and
+  unchanged canonical Java/Python descriptor vectors.
+
+- Add a private TypeScript authoring preview with declarations, static validation
+  and generation-1 descriptors matching the shared vectors. Runtime execution,
+  governed packaging and full SDK conformance remain tracked in #242.
+
+- Update the Admin UI Vite dependency to 8.4.4 to resolve its blocking npm
+  vulnerability finding.
+
+- Add a .NET 10 authoring preview with attributes, analyzers, typed accessors and
+  generation-1 descriptors aligned with Java/Python, plus verified local NuGet
+  consumption. Runtime execution and full SDK qualification remain in #243.
+
+- Sign the qualified public OLO, ToolGate and Device Helm OCI manifest digests
+  with GitHub Actions OIDC. Verify exact signer/source identities before exposing
+  version tags and again before release finalization; retain the signature
+  receipt with the release assets. Live Artifact Hub badge confirmation requires
+  a signed release to be indexed.
+
 - Publish development Helm charts under `charts-dev/`, keeping alpha/beta/RC/stable
   charts under `charts/` for public catalogs. Container paths keep exact version tags.
 
@@ -118,6 +145,6 @@
   fresh release. Keep only unfinished work in docs/plans, with two root README
   slideshows and separate media, performance and monitoring references.
 
-See [current security scope](https://github.com/olo-labs/olo-toolgate/blob/main/docs/security/zero-trust-boundaries.md) and
-[release preparation](https://github.com/olo-labs/olo-toolgate/blob/main/docs/development/how-to-release.md) before deployment.
+See [current security scope](https://github.com/olo-labs/olo/blob/main/docs/security/zero-trust-boundaries.md) and
+[release preparation](https://github.com/olo-labs/olo/blob/main/docs/development/how-to-release.md) before deployment.
 These notes do not claim complete production or roadmap qualification.

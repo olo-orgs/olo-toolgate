@@ -40,6 +40,7 @@ POLICY = {
     # A read-only PR gate requires hosted base/head event SHAs; its policy is
     # covered offline by test_pr_policy, not replayed as a build/publication job.
     'pr-policy.contribution-policy': 'admission',
+    'fork-ci.checks': 'fork-push',
     'preflight.metadata': 'replay',
     'foundation.python': 'replay',
     'foundation.ui': 'replay',
@@ -54,6 +55,7 @@ POLICY = {
     'foundation.core-mcp': 'staged',
     'foundation.check': 'staged',
     'foundation.python-sdk': 'python-matrix',
+    'foundation.dotnet-sdk': 'dotnet-sdk',
     'images.quickstart': 'artifacts',
     'images.control': 'artifacts',
     'images.gateway': 'artifacts',
@@ -86,11 +88,13 @@ POLICY = {
     'manual-development-release.publish-marketplace': 'publication',
 }
 REASONS = {
+    'dotnet-sdk': 'Requires a .NET 10 SDK host; run python tools/dotnet/check.py directly. The generic local replay image has no .NET SDK.',
     'hosted-diagnostics': 'Hosted scorecard artifact and Actions summary publication; execute tools/security/scorecard.py --execute locally. Missing case adapters are explicit acceptance gaps, never a passing security gate.',
     'hosted-report': 'Reporting-only coverage collection and Sonar upload use hosted repository variables, optional secrets and Actions summaries; collector helpers can run independently locally.',
     'python-matrix': 'Requires the hosted Python 3.10â€“3.14 and Linux, Windows and macOS matrix; foundation also runs the SDK tests locally on Python 3.12.',
     'legacy': 'Compatibility-only reusable body; the unified main pipeline owns these checks in foundation and images, so local default replay does not repeat them.',
-    'admission': 'Shared admission logic is tested offline by tests/ci; GitHub event routing and repository variables require hosted validation.',
+    'admission': 'Shared admission logic is tested offline by tests/ci; GitHub event routing requires hosted validation.',
+    'fork-push': 'Requires a fork push and the previous commit to select Java checks. Run the source, documentation and Java example checks directly for local validation.',
     'native': 'Requires all six native VMs and system service/installer support.',
     'artifacts': 'Requires genuine artifacts from the complete six-platform native matrix.',
     'staged': 'Consumes artifacts uploaded by an earlier job of the same run; replay the producing jobs locally and rely on hosted CI for the hand-off.',

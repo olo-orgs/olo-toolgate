@@ -57,7 +57,7 @@ class ReleaseIdentityTests(unittest.TestCase):
 
 class ReleaseAllocationTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, GITHUB_RUN_ID='100', GITHUB_REPOSITORY='olo-labs/olo-toolgate')
+        env = patch.dict(os.environ, GITHUB_RUN_ID='100', GITHUB_REPOSITORY='olo-labs/olo')
         env.start()
         self.addCleanup(env.stop)
 
@@ -155,6 +155,7 @@ class VersionPropagationTests(unittest.TestCase):
                      'package-lock.json','apps/admin-ui/package.json','apps/browser-extension/manifest.json','core-mcp/echo/toolgate.json','examples/tool-builder-json/toolgate.json',
                      'deploy/helm/olo-toolgate/Chart.yaml','deploy/helm/olo/Chart.yaml','deploy/helm/olo-device/Chart.yaml','tools/contracts/version.py','tools/contracts/generate.py',
                      'tool-sdk/python-sdk/pyproject.toml','tool-sdk/python-sdk/src/toolgate/_version.py',
+                     'tool-sdk/typescript-sdk/sdk/package.json','tool-sdk/typescript-sdk/sdk/src/version.ts',
                      'apps/langgraph-runtime/pyproject.toml'}
             names = subprocess.check_output(['git','ls-files','-z'], cwd=ROOT).decode().split('\0')
             names = set(names) | {'apps/langgraph-runtime/pyproject.toml'}
@@ -173,6 +174,10 @@ class VersionPropagationTests(unittest.TestCase):
             self.assertEqual((target/'VERSION').read_text().strip(), '1.0.0-beta.42')
             self.assertEqual(tomllib.loads((target/'apps/langgraph-runtime/pyproject.toml').read_text())['project']['version'], '1.0.0b42')
             self.assertEqual(tomllib.loads((target/'tool-sdk/python-sdk/pyproject.toml').read_text())['project']['version'], '1.0.0b42')
+            self.assertEqual(json.loads((target/'tool-sdk/typescript-sdk/sdk/package.json').read_text())['version'], '1.0.0-beta.42')
+            sdk_version = (target/'tool-sdk/typescript-sdk/sdk/src/version.ts').read_text()
+            self.assertIn('SDK_VERSION = "1.0.0-beta.42"', sdk_version)
+            self.assertIn('CONTRACTS_VERSION = "1.0.0-beta.42"', sdk_version)
             self.assertEqual(json.loads((target/'core-mcp/echo/toolgate.json').read_text())['sdkVersion'], '1.0.0-beta.42')
             self.assertEqual(json.loads((target/'examples/tool-builder-json/toolgate.json').read_text())['sdkVersion'], '1.0.0-beta.42')
             self.assertEqual((target/'packages/contracts/VERSION').read_text().strip(), '1.0.0-beta.42')
@@ -183,7 +188,7 @@ class VersionPropagationTests(unittest.TestCase):
             self.assertEqual([p for p in lock['package'] if 'source' in p],
                              [p for p in original['package'] if 'source' in p])
             npm = json.loads((target/'package-lock.json').read_text())
-            self.assertEqual({npm['packages'][p]['version'] for p in ('','apps/admin-ui','packages/contracts/typescript')}, {'1.0.0-beta.42'})
+            self.assertEqual({npm['packages'][p]['version'] for p in ('','apps/admin-ui','packages/contracts/typescript','tool-sdk/typescript-sdk/sdk')}, {'1.0.0-beta.42'})
             mapping = json.loads((target/'config/initial/releases.json').read_text())
             self.assertEqual(mapping['releases']['1.0.0-beta.42'], 'standard-v1')
             extension = json.loads((target/'apps/browser-extension/manifest.json').read_text())
@@ -302,7 +307,7 @@ class RegistryResumeTests(unittest.TestCase):
                 return remote.get(url)
             with patch.object(pipeline, 'OUTPUT', output), patch.object(pipeline, 'maven_request', side_effect=request), \
                     patch.object(prepare, 'create_tag'), patch.dict(os.environ, MAVEN_REPOSITORY_URL='https://maven.example.test/releases',
-                    MAVEN_USERNAME='user', MAVEN_PASSWORD='fixture', GITHUB_REPOSITORY='olo-labs/olo-toolgate'):
+                    MAVEN_USERNAME='user', MAVEN_PASSWORD='fixture', GITHUB_REPOSITORY='olo-labs/olo'):
                 pipeline.publish_maven(dict(release(), commit=PREPARED))
                 self.assertNotIn(first, writes)
                 writes.clear()
@@ -384,7 +389,7 @@ class OriginalBuildGateTests(unittest.TestCase):
     def test_reuse_requires_successful_original_platform_gates_and_reserved_run(self):
         info=dict(release(),commit=PREPARED,buildRun='200')
         producer=dict(path='.github/workflows/build-release.yml',event='workflow_dispatch',
-                      head_branch=info['branch'],head_sha=PREPARED,repository=dict(full_name='olo-labs/olo-toolgate'))
+                      head_branch=info['branch'],head_sha=PREPARED,repository=dict(full_name='olo-labs/olo'))
         names=['preflight / metadata','foundation / check','clients / public-bundle','images / verify','Collect immutable release bundle']
         names += ['clients / native ('+target+')' for target in (
             'x86_64-unknown-linux-gnu','aarch64-unknown-linux-gnu','x86_64-pc-windows-msvc',
@@ -393,7 +398,7 @@ class OriginalBuildGateTests(unittest.TestCase):
         with patch.object(pipeline,'selection',return_value=info), patch.object(prepare,'api',return_value=producer), \
                 patch.object(prepare,'pages',return_value=[dict(jobs=jobs)]), \
                 patch.object(prepare,'tag',return_value=(PREPARED,dict(commit=PREPARED,buildRun='200'))), \
-                patch.dict(os.environ,GITHUB_REPOSITORY='olo-labs/olo-toolgate'):
+                patch.dict(os.environ,GITHUB_REPOSITORY='olo-labs/olo'):
             pipeline.verify_run('200',collected=True)
             for conclusion in ('failure','skipped','cancelled',None):
                 jobs[-1]['conclusion']=conclusion
